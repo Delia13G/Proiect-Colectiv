@@ -95,6 +95,11 @@ const router = createRouter({
       meta: { compactSidebar: true },
       props: parseChatRouteProps('SOCIAL'),
     },
+    {
+      path: '/social/groups',
+      name: 'social-groups',
+      component: () => import('../views/SocialGroupsView.vue'),
+    },
   ],
 });
 
