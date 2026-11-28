@@ -41,6 +41,18 @@ export interface ActiveCallRecord {
   startedAt: number;
 }
 
+export interface SocialChatBridgeInput {
+  id: number;
+  name: string;
+  message?: string;
+  avatar?: string | null;
+  active?: boolean;
+  timestamp?: string | Date;
+  unreadCount?: number;
+  messageType?: 'text' | 'image' | 'audio' | 'file';
+  isGroup?: boolean;
+}
+
 const toKey = (id: ChatEntityId): string => String(id);
 
 const formatDurationSeconds = (secs: number): string => {
@@ -994,7 +1006,6 @@ export const useChatStore = defineStore('chat', () => {
       },
     });
   };
-
   // ==========================================
   // 8. ACȚIUNI GRUP (Add Member, Toggle Admin, Remove Member, Leave)
   // ==========================================
@@ -1423,6 +1434,91 @@ export const useChatStore = defineStore('chat', () => {
     }
   };
 
+  const openOrCreateFromSocialChat = (socialChat: SocialChatBridgeInput): ChatEntityId => {
+    const normalizedName = socialChat.name.trim().toLowerCase();
+    const existing = chatsByLens.value.SOCIAL.find(
+      (c) => c.name.trim().toLowerCase() === normalizedName
+    );
+
+    if (existing) {
+      existing.unread = 0;
+      return existing.id;
+    }
+
+    const createdAt = socialChat.timestamp
+      ? new Date(socialChat.timestamp).getTime()
+      : Date.now();
+    const safeTime = Number.isNaN(createdAt) ? Date.now() : createdAt;
+
+    if (socialChat.isGroup) {
+      return createChat('SOCIAL', {
+        mode: 'group',
+        name: socialChat.name,
+        members: [],
+        initialMessage: socialChat.message || undefined,
+        avatarFile: undefined,
+      });
+    }
+
+    const newId = ++nextChatNumericId;
+    const key = toKey(newId);
+    const username = slugifyUsername(socialChat.name) || `social.${socialChat.id}`;
+
+    const previewText =
+      socialChat.message?.trim() ||
+      (socialChat.messageType === 'image'
+        ? 'Photo'
+        : socialChat.messageType === 'audio'
+          ? 'Voice message'
+          : socialChat.messageType === 'file'
+            ? 'File attachment'
+            : 'Start the conversation...');
+
+    chatsByLens.value.SOCIAL = [
+      {
+        id: newId,
+        name: socialChat.name,
+        message: previewText,
+        lastMessageAt: safeTime,
+        unread: 0,
+        avatarUrl: socialChat.avatar ?? null,
+        status: socialChat.active ? 'online' : 'offline',
+      },
+      ...chatsByLens.value.SOCIAL,
+    ];
+
+    profilesByChatId.value = {
+      ...profilesByChatId.value,
+      [key]: {
+        username,
+        location: 'Cluj-Napoca, Romania',
+      },
+    };
+
+    if (socialChat.message || socialChat.messageType === 'image') {
+      messagesByChatId.value = {
+        ...messagesByChatId.value,
+        [key]: [
+          {
+            id: nextMessageId(),
+            text: socialChat.message || '',
+            isMine: false,
+            timestamp: new Date(safeTime),
+            status: 'read',
+            type: socialChat.messageType === 'image' ? 'image' : 'text',
+          },
+        ],
+      };
+    } else {
+      messagesByChatId.value = {
+        ...messagesByChatId.value,
+        [key]: [],
+      };
+    }
+
+    return newId;
+  };
+
   return {
     // State
     currentUserId,
@@ -1483,5 +1579,6 @@ export const useChatStore = defineStore('chat', () => {
     reactToMessage,
     retryMessage,
     clearChat,
+    openOrCreateFromSocialChat
   };
 });
