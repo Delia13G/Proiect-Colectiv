@@ -24,7 +24,7 @@ jobs:
         working-directory: ./backend
         run: |
           chmod +x ./mvnw
-          ./mvnw clean package -DskipTests
+          ./mvnw clean verify
 
   build-frontend:
     name: Build Vue Frontend
