@@ -1,25 +1,20 @@
 <script setup lang="ts">
-import SocialTopNavBar from '../components/social/SocialTopNavBar.vue';
-import SocialSidebarLeft from '../components/social/SocialSidebarLeft.vue';
 import SocialGrid from '../components/social/SocialGrid.vue';
 import SocialFilterSidebar from '../components/social/SocialFilterSidebar.vue';
 </script>
 
 <template>
-  <div class="min-h-screen bg-slate-950 text-white font-sans flex flex-col">
-    <SocialTopNavBar />
-    
-    <!-- Am micșorat gap-ul și padding-ul pentru un look mai compact -->
-    <main class="flex-1 max-w-screen-2xl w-full mx-auto grid grid-cols-12 gap-5 px-6 py-4">
-      <div class="col-span-2"> <!-- Sidebar mai îngust -->
-        <SocialSidebarLeft />
-      </div>
-      <div class="col-span-7"> <!-- Grila mai lată -->
+  <div class="w-full flex-1 min-w-0 bg-slate-950 text-white font-sans">
+    <div class="w-full flex flex-col lg:flex-row items-start gap-4 px-4 lg:px-6 py-4">
+      <!-- Gridul de 3 coloane se extinde pe tot spațiul rămas între sidebar-ul stâng și filtre -->
+      <div class="flex-1 min-w-0 w-full">
         <SocialGrid />
       </div>
-      <div class="col-span-3"> <!-- Filtrele -->
+
+      <!-- Coloana din dreapta pentru filtre -->
+      <div class="w-full lg:w-72 xl:w-80 shrink-0">
         <SocialFilterSidebar />
       </div>
-    </main>
+    </div>
   </div>
 </template>
