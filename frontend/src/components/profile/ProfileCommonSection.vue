@@ -1,0 +1,745 @@
+<!-- frontend/src/components/profile/ProfileCommonSection.vue -->
+<script setup lang="ts">
+import { ref, computed, watch, nextTick, onMounted, onUnmounted } from 'vue';
+import {
+  Camera,
+  Trash2,
+  ShieldCheck,
+  ShieldAlert,
+  MapPin,
+  GraduationCap,
+  Mail,
+  AtSign,
+  User,
+  AlertCircle,
+  Globe,
+  Upload,
+} from 'lucide-vue-next';
+import { getAvatarInitials, getAvatarTone } from '../../utils/avatar';
+import { getLensTheme } from '../../utils/lensTheme';
+import { sanitizeSafeUrl } from '../../utils/url';
+import type { ChatLens, ChatPresenceStatus } from '../../types/chat';
+import {
+  PRESENCE_STATUS_OPTIONS,
+  PROFILE_IMAGE_ACCEPT,
+  PROFILE_LIMITS,
+  type CoreProfile,
+  type ProfileValidationErrors,
+} from '../../types/profile';
+
+export type CoreFieldKey = keyof ProfileValidationErrors['core'];
+
+export interface ProfileCommonSectionProps {
+  modelValue: CoreProfile;
+  activeLens?: ChatLens;
+  errors?: ProfileValidationErrors['core'];
+  avatarError?: string | null;
+  /** Emailul salvat și verificat (opțional — pentru a semnala re-verificarea la editare) */
+  verifiedEmail?: string | null;
+  isDirty?: boolean;
+  disabled?: boolean;
+  idPrefix?: string;
+}
+
+const MAX_EMAIL_LENGTH = 254;
+let instanceSeq = 0;
+
+const props = withDefaults(defineProps<ProfileCommonSectionProps>(), {
+  activeLens: 'PRO',
+  errors: () => ({}),
+  avatarError: null,
+  verifiedEmail: null,
+  isDirty: false,
+  disabled: false,
+  idPrefix: undefined,
+});
+
+const emit = defineEmits<{
+  'update:modelValue': [value: CoreProfile];
+  'upload-avatar': [file: File];
+  'remove-avatar': [];
+}>();
+
+const instanceId = ++instanceSeq;
+const prefix = computed(() => props.idPrefix || `profile-core-${instanceId}`);
+const headingId = computed(() => `${prefix.value}-heading`);
+const presenceName = computed(() => `${prefix.value}-presence`);
+
+const fieldId = (field: CoreFieldKey) => `${prefix.value}-${field}`;
+const errorId = (field: CoreFieldKey) => `${prefix.value}-${field}-err`;
+
+const lensTheme = computed(() => getLensTheme(props.activeLens));
+
+const fileInputRef = ref<HTMLInputElement | null>(null);
+const uploadBtnRef = ref<HTMLButtonElement | null>(null);
+const avatarImgRef = ref<HTMLImageElement | null>(null);
+
+const fullNameInputRef = ref<HTMLInputElement | null>(null);
+const usernameInputRef = ref<HTMLInputElement | null>(null);
+const emailInputRef = ref<HTMLInputElement | null>(null);
+const locationInputRef = ref<HTMLInputElement | null>(null);
+const universityInputRef = ref<HTMLInputElement | null>(null);
+
+const avatarFailed = ref(false);
+const isDraggingFile = ref(false);
+let dragDepth = 0;
+let isUnmounted = false;
+
+const safeAvatarUrl = computed(() =>
+  sanitizeSafeUrl(props.modelValue.defaultAvatarUrl, {
+    allowBlob: true,
+    allowRelative: true,
+  })
+);
+
+const syncCachedAvatarError = async () => {
+  if (!safeAvatarUrl.value || avatarFailed.value) return;
+  await nextTick();
+  if (isUnmounted) return;
+  const img = avatarImgRef.value;
+  if (img && img.complete && img.naturalWidth === 0) {
+    avatarFailed.value = true;
+  }
+};
+
+watch(safeAvatarUrl, () => {
+  avatarFailed.value = false;
+  syncCachedAvatarError();
+});
+
+const hasConfiguredAvatar = computed(() => Boolean(props.modelValue.defaultAvatarUrl));
+const hasValidAvatar = computed(() => Boolean(safeAvatarUrl.value) && !avatarFailed.value);
+const avatarTone = computed(() =>
+  getAvatarTone(props.modelValue.fullName || props.modelValue.username)
+);
+const avatarInitials = computed(
+  () => getAvatarInitials(props.modelValue.fullName || props.modelValue.username, 2) || '?'
+);
+
+const emailVerificationState = computed<'verified' | 'pending' | 'unverified'>(() => {
+  if (!props.modelValue.emailVerified) return 'unverified';
+  if (
+    props.verifiedEmail &&
+    props.modelValue.email.trim().toLowerCase() !== props.verifiedEmail.trim().toLowerCase()
+  ) {
+    return 'pending';
+  }
+  return 'verified';
+});
+
+const activePresenceOption = computed(
+  () =>
+    PRESENCE_STATUS_OPTIONS.find((opt) => opt.value === props.modelValue.presenceStatus) ??
+    PRESENCE_STATUS_OPTIONS[0]
+);
+
+const counterClass = (length: number, max: number): string => {
+  if (length >= max) return 'text-amber-400';
+  if (length >= Math.floor(max * 0.9)) return 'text-amber-300/80';
+  return 'text-slate-500';
+};
+
+const patchCore = <K extends keyof CoreProfile>(key: K, value: CoreProfile[K]) => {
+  emit('update:modelValue', {
+    ...props.modelValue,
+    [key]: value,
+  });
+};
+
+const handleUsernameInput = (event: Event) => {
+  const input = event.target as HTMLInputElement;
+  const raw = input.value;
+  const caret = input.selectionStart ?? raw.length;
+
+  const sanitize = (str: string) => str.replace(/^@+/, '').replace(/\s+/g, '');
+  const cleaned = sanitize(raw);
+
+  // Sincronizează imediat DOM-ul chiar dacă valoarea curățată coincide cu prop-ul curent
+  if (cleaned !== raw) {
+    const cleanedBeforeCaret = sanitize(raw.slice(0, caret));
+    input.value = cleaned;
+    const nextCaret = Math.min(cleanedBeforeCaret.length, cleaned.length);
+    input.setSelectionRange(nextCaret, nextCaret);
+  }
+
+  if (cleaned !== props.modelValue.username) {
+    patchCore('username', cleaned);
+  }
+};
+
+const openFilePicker = () => {
+  if (props.disabled) return;
+  fileInputRef.value?.click();
+};
+
+const handleAvatarFileSelect = (event: Event) => {
+  const input = event.target as HTMLInputElement;
+  const file = input.files?.[0];
+  input.value = '';
+  if (!file || props.disabled) return;
+  emit('upload-avatar', file);
+};
+
+const handleRemoveAvatar = () => {
+  if (props.disabled) return;
+  emit('remove-avatar');
+  nextTick(() => {
+    if (!isUnmounted) uploadBtnRef.value?.focus();
+  });
+};
+
+const hasFilePayload = (event: DragEvent): boolean =>
+  Boolean(event.dataTransfer && Array.from(event.dataTransfer.types).includes('Files'));
+
+const handleDragEnter = (event: DragEvent) => {
+  if (props.disabled || !hasFilePayload(event)) return;
+  dragDepth++;
+  isDraggingFile.value = true;
+};
+
+const handleDragOver = (event: DragEvent) => {
+  if (props.disabled || !hasFilePayload(event)) return;
+  if (event.dataTransfer) {
+    event.dataTransfer.dropEffect = 'copy';
+  }
+};
+
+const handleDragLeave = () => {
+  if (dragDepth === 0) return;
+  dragDepth = Math.max(0, dragDepth - 1);
+  if (dragDepth === 0) {
+    isDraggingFile.value = false;
+  }
+};
+
+const handleDrop = (event: DragEvent) => {
+  dragDepth = 0;
+  isDraggingFile.value = false;
+  if (props.disabled) return;
+
+  const files = event.dataTransfer?.files;
+  if (!files || files.length === 0) return;
+  const candidate = Array.from(files).find((f) => f.type.startsWith('image/')) ?? files[0];
+  if (candidate) {
+    emit('upload-avatar', candidate);
+  }
+};
+
+const statusDotClass = (status: ChatPresenceStatus): string => {
+  switch (status) {
+    case 'online':
+      return 'bg-emerald-500';
+    case 'away':
+      return 'bg-amber-400';
+    case 'busy':
+    case 'dnd':
+      return 'bg-rose-500';
+    default:
+      return 'bg-slate-500';
+  }
+};
+
+const focusField = (field: CoreFieldKey): boolean => {
+  const map: Record<CoreFieldKey, HTMLInputElement | null> = {
+    fullName: fullNameInputRef.value,
+    username: usernameInputRef.value,
+    email: emailInputRef.value,
+    location: locationInputRef.value,
+    university: universityInputRef.value,
+  };
+  const el = map[field];
+  if (!el) return false;
+  el.focus();
+  el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  return true;
+};
+
+const focusFirstError = (): boolean => {
+  const order: readonly CoreFieldKey[] = [
+    'fullName',
+    'username',
+    'email',
+    'location',
+    'university',
+  ];
+  for (const key of order) {
+    if (props.errors[key]) {
+      return focusField(key);
+    }
+  }
+  return false;
+};
+
+defineExpose({ focusField, focusFirstError });
+
+onMounted(syncCachedAvatarError);
+
+onUnmounted(() => {
+  isUnmounted = true;
+});
+</script>
+
+<template>
+  <section
+    :aria-labelledby="headingId"
+    class="rounded-2xl bg-slate-900/70 backdrop-blur-xl border border-white/10 p-5 sm:p-6 shadow-xl space-y-6"
+  >
+    <!-- Header Secțiune Comună -->
+    <div class="flex flex-wrap items-start justify-between gap-3 pb-4 border-b border-white/10">
+      <div class="flex items-center gap-3 min-w-0">
+        <div
+          class="w-10 h-10 rounded-xl bg-slate-800/90 border border-white/10 flex items-center justify-center text-slate-200 shrink-0"
+        >
+          <Globe :size="19" aria-hidden="true" />
+        </div>
+        <div class="min-w-0">
+          <div class="flex items-center gap-2">
+            <h2 :id="headingId" class="text-base font-bold text-white">
+              Shared Account Identity
+            </h2>
+            <span
+              v-if="isDirty"
+              class="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-amber-500/15 text-amber-300 border border-amber-500/30"
+            >
+              Unsaved
+            </span>
+          </div>
+          <p class="text-xs text-slate-400 mt-0.5">
+            Synced across PRO, SOCIAL, and DATE. You can customize lens-specific details below.
+          </p>
+        </div>
+      </div>
+    </div>
+
+    <!-- Default Avatar Row (Click + Drag & Drop) -->
+    <div
+      @dragenter.prevent="handleDragEnter"
+      @dragover.prevent="handleDragOver"
+      @dragleave="handleDragLeave"
+      @drop.prevent="handleDrop"
+      class="flex flex-col sm:flex-row sm:items-center gap-4 p-3.5 -mx-1 rounded-2xl border transition-colors duration-200 motion-reduce:transition-none"
+      :class="
+        isDraggingFile
+          ? 'bg-slate-800/80 border-dashed border-white/40'
+          : 'bg-slate-950/35 border-white/5'
+      "
+    >
+      <div class="relative w-20 h-20 shrink-0">
+        <button
+          type="button"
+          :disabled="disabled"
+          @click="openFilePicker"
+          :aria-label="hasConfiguredAvatar ? 'Change default profile photo' : 'Upload default profile photo'"
+          class="group relative w-20 h-20 rounded-2xl overflow-hidden border-2 shadow-lg flex items-center justify-center text-xl font-bold cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-offset-slate-900 disabled:opacity-50 disabled:cursor-not-allowed"
+          :class="[
+            lensTheme.focusVisibleRing,
+            hasValidAvatar
+              ? 'bg-slate-800 border-white/15'
+              : `${avatarTone.surface} ${avatarTone.border}`,
+          ]"
+        >
+          <img
+            v-if="hasValidAvatar"
+            ref="avatarImgRef"
+            :key="safeAvatarUrl!"
+            :src="safeAvatarUrl!"
+            width="80"
+            height="80"
+            loading="eager"
+            decoding="async"
+            referrerpolicy="no-referrer"
+            draggable="false"
+            alt=""
+            @error="avatarFailed = true"
+            class="w-full h-full object-cover"
+          />
+          <span v-else aria-hidden="true">{{ avatarInitials }}</span>
+
+          <!-- Hover / Drag overlay -->
+          <span
+            aria-hidden="true"
+            class="absolute inset-0 bg-slate-950/60 flex items-center justify-center text-white transition-opacity duration-150 motion-reduce:transition-none"
+            :class="isDraggingFile ? 'opacity-100' : 'opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100'"
+          >
+            <Upload v-if="isDraggingFile" :size="20" />
+            <Camera v-else :size="20" />
+          </span>
+        </button>
+
+        <span
+          class="pointer-events-none absolute -bottom-1 -right-1 w-4 h-4 rounded-full border-2 border-slate-900 transition-colors"
+          :class="statusDotClass(modelValue.presenceStatus)"
+          aria-hidden="true"
+        />
+      </div>
+
+      <div class="flex-1 min-w-0 space-y-2">
+        <div>
+          <p class="text-xs font-semibold text-white">Default profile photo</p>
+          <p class="text-[11px] text-slate-400 mt-0.5">
+            Fallback on every lens unless overridden below. Drop an image here or upload (JPG, PNG, WebP, GIF · max {{ PROFILE_LIMITS.MAX_IMAGE_SIZE_MB }} MB).
+          </p>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-2">
+          <input
+            ref="fileInputRef"
+            type="file"
+            :accept="PROFILE_IMAGE_ACCEPT"
+            :disabled="disabled"
+            class="hidden"
+            @change="handleAvatarFileSelect"
+          />
+
+          <button
+            ref="uploadBtnRef"
+            type="button"
+            :disabled="disabled"
+            @click="openFilePicker"
+            class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-white/10 text-xs font-semibold text-white transition-colors cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-slate-400 disabled:opacity-50 disabled:cursor-not-allowed"
+          >
+            <Camera :size="14" aria-hidden="true" />
+            <span>{{ hasConfiguredAvatar ? 'Change photo' : 'Upload photo' }}</span>
+          </button>
+
+          <button
+            v-if="hasConfiguredAvatar"
+            type="button"
+            :disabled="disabled"
+            @click="handleRemoveAvatar"
+            class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/25 text-xs font-semibold text-rose-300 transition-colors cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-rose-400 disabled:opacity-50 disabled:cursor-not-allowed"
+          >
+            <Trash2 :size="14" aria-hidden="true" />
+            <span>Remove</span>
+          </button>
+        </div>
+
+        <p
+          v-if="avatarError"
+          role="alert"
+          class="flex items-center gap-1.5 text-xs text-rose-400"
+        >
+          <AlertCircle :size="13" class="shrink-0" aria-hidden="true" />
+          <span>{{ avatarError }}</span>
+        </p>
+        <p
+          v-else-if="hasConfiguredAvatar && avatarFailed"
+          role="status"
+          class="flex items-center gap-1.5 text-[11px] text-amber-300"
+        >
+          <AlertCircle :size="13" class="shrink-0" aria-hidden="true" />
+          <span>Current photo couldn't be loaded. Upload a new one or remove it.</span>
+        </p>
+      </div>
+    </div>
+
+    <!-- Câmpuri de Identitate -->
+    <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+      <!-- Full Name -->
+      <div class="space-y-1.5">
+        <div class="flex items-center justify-between gap-2">
+          <label :for="fieldId('fullName')" class="text-xs font-semibold text-slate-200">
+            Display name <span class="text-rose-400" aria-hidden="true">*</span>
+          </label>
+          <span
+            class="text-[10px] font-mono tabular-nums"
+            :class="counterClass(modelValue.fullName.length, PROFILE_LIMITS.MAX_NAME_LENGTH)"
+          >
+            {{ modelValue.fullName.length }}/{{ PROFILE_LIMITS.MAX_NAME_LENGTH }}
+          </span>
+        </div>
+        <div class="relative">
+          <User
+            :size="15"
+            class="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-500"
+            aria-hidden="true"
+          />
+          <input
+            :id="fieldId('fullName')"
+            ref="fullNameInputRef"
+            type="text"
+            autocomplete="name"
+            aria-required="true"
+            :disabled="disabled"
+            :maxlength="PROFILE_LIMITS.MAX_NAME_LENGTH"
+            :value="modelValue.fullName"
+            :aria-invalid="Boolean(errors.fullName)"
+            :aria-describedby="errors.fullName ? errorId('fullName') : undefined"
+            placeholder="Your full name"
+            @input="patchCore('fullName', ($event.target as HTMLInputElement).value)"
+            class="w-full rounded-xl bg-slate-950/70 border py-2.5 pl-10 pr-3.5 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:ring-2 transition-colors disabled:opacity-50"
+            :class="
+              errors.fullName
+                ? 'border-rose-500/50 focus:ring-rose-500/40'
+                : `border-white/10 ${lensTheme.ring}`
+            "
+          />
+        </div>
+        <p
+          v-if="errors.fullName"
+          :id="errorId('fullName')"
+          role="alert"
+          class="flex items-center gap-1.5 text-xs text-rose-400"
+        >
+          <AlertCircle :size="13" class="shrink-0" aria-hidden="true" />
+          <span>{{ errors.fullName }}</span>
+        </p>
+      </div>
+
+      <!-- Username -->
+      <div class="space-y-1.5">
+        <div class="flex items-center justify-between gap-2">
+          <label :for="fieldId('username')" class="text-xs font-semibold text-slate-200">
+            Username <span class="text-rose-400" aria-hidden="true">*</span>
+          </label>
+          <span
+            class="text-[10px] font-mono tabular-nums"
+            :class="counterClass(modelValue.username.length, PROFILE_LIMITS.MAX_USERNAME_LENGTH)"
+          >
+            {{ modelValue.username.length }}/{{ PROFILE_LIMITS.MAX_USERNAME_LENGTH }}
+          </span>
+        </div>
+        <div class="relative">
+          <AtSign
+            :size="15"
+            class="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-500"
+            aria-hidden="true"
+          />
+          <input
+            :id="fieldId('username')"
+            ref="usernameInputRef"
+            type="text"
+            autocomplete="username"
+            autocapitalize="none"
+            autocorrect="off"
+            spellcheck="false"
+            aria-required="true"
+            :disabled="disabled"
+            :maxlength="PROFILE_LIMITS.MAX_USERNAME_LENGTH"
+            :value="modelValue.username"
+            :aria-invalid="Boolean(errors.username)"
+            :aria-describedby="errors.username ? errorId('username') : undefined"
+            placeholder="your.handle"
+            @input="handleUsernameInput"
+            class="w-full rounded-xl bg-slate-950/70 border py-2.5 pl-10 pr-3.5 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:ring-2 transition-colors disabled:opacity-50"
+            :class="
+              errors.username
+                ? 'border-rose-500/50 focus:ring-rose-500/40'
+                : `border-white/10 ${lensTheme.ring}`
+            "
+          />
+        </div>
+        <p
+          v-if="errors.username"
+          :id="errorId('username')"
+          role="alert"
+          class="flex items-center gap-1.5 text-xs text-rose-400"
+        >
+          <AlertCircle :size="13" class="shrink-0" aria-hidden="true" />
+          <span>{{ errors.username }}</span>
+        </p>
+      </div>
+
+      <!-- Email (cu status dinamic de verificare) -->
+      <div class="space-y-1.5">
+        <div class="flex items-center justify-between gap-2">
+          <label :for="fieldId('email')" class="text-xs font-semibold text-slate-200">
+            Email address <span class="text-rose-400" aria-hidden="true">*</span>
+          </label>
+          <span
+            v-if="emailVerificationState === 'verified'"
+            class="inline-flex items-center gap-1 text-[10px] font-semibold text-emerald-400"
+          >
+            <ShieldCheck :size="12" aria-hidden="true" />
+            <span>Verified</span>
+          </span>
+          <span
+            v-else-if="emailVerificationState === 'pending'"
+            class="inline-flex items-center gap-1 text-[10px] font-semibold text-amber-400"
+          >
+            <ShieldAlert :size="12" aria-hidden="true" />
+            <span>Re-verification needed</span>
+          </span>
+        </div>
+        <div class="relative">
+          <Mail
+            :size="15"
+            class="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-500"
+            aria-hidden="true"
+          />
+          <input
+            :id="fieldId('email')"
+            ref="emailInputRef"
+            type="email"
+            inputmode="email"
+            autocomplete="email"
+            autocapitalize="none"
+            spellcheck="false"
+            aria-required="true"
+            :maxlength="MAX_EMAIL_LENGTH"
+            :disabled="disabled"
+            :value="modelValue.email"
+            :aria-invalid="Boolean(errors.email)"
+            :aria-describedby="errors.email ? errorId('email') : undefined"
+            placeholder="name@university.edu"
+            @input="patchCore('email', ($event.target as HTMLInputElement).value)"
+            class="w-full rounded-xl bg-slate-950/70 border py-2.5 pl-10 pr-3.5 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:ring-2 transition-colors disabled:opacity-50"
+            :class="
+              errors.email
+                ? 'border-rose-500/50 focus:ring-rose-500/40'
+                : `border-white/10 ${lensTheme.ring}`
+            "
+          />
+        </div>
+        <p
+          v-if="errors.email"
+          :id="errorId('email')"
+          role="alert"
+          class="flex items-center gap-1.5 text-xs text-rose-400"
+        >
+          <AlertCircle :size="13" class="shrink-0" aria-hidden="true" />
+          <span>{{ errors.email }}</span>
+        </p>
+      </div>
+
+      <!-- Location -->
+      <div class="space-y-1.5">
+        <div class="flex items-center justify-between gap-2">
+          <label :for="fieldId('location')" class="text-xs font-semibold text-slate-200">
+            City / Location
+          </label>
+          <span
+            class="text-[10px] font-mono tabular-nums"
+            :class="counterClass(modelValue.location.length, PROFILE_LIMITS.MAX_LOCATION_LENGTH)"
+          >
+            {{ modelValue.location.length }}/{{ PROFILE_LIMITS.MAX_LOCATION_LENGTH }}
+          </span>
+        </div>
+        <div class="relative">
+          <MapPin
+            :size="15"
+            class="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-500"
+            aria-hidden="true"
+          />
+          <input
+            :id="fieldId('location')"
+            ref="locationInputRef"
+            type="text"
+            autocomplete="address-level2"
+            :disabled="disabled"
+            :maxlength="PROFILE_LIMITS.MAX_LOCATION_LENGTH"
+            :value="modelValue.location"
+            :aria-invalid="Boolean(errors.location)"
+            :aria-describedby="errors.location ? errorId('location') : undefined"
+            placeholder="e.g. Cluj-Napoca, Romania"
+            @input="patchCore('location', ($event.target as HTMLInputElement).value)"
+            class="w-full rounded-xl bg-slate-950/70 border py-2.5 pl-10 pr-3.5 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:ring-2 transition-colors disabled:opacity-50"
+            :class="
+              errors.location
+                ? 'border-rose-500/50 focus:ring-rose-500/40'
+                : `border-white/10 ${lensTheme.ring}`
+            "
+          />
+        </div>
+        <p
+          v-if="errors.location"
+          :id="errorId('location')"
+          role="alert"
+          class="flex items-center gap-1.5 text-xs text-rose-400"
+        >
+          <AlertCircle :size="13" class="shrink-0" aria-hidden="true" />
+          <span>{{ errors.location }}</span>
+        </p>
+      </div>
+
+      <!-- University / Faculty (Full Width) -->
+      <div class="space-y-1.5 sm:col-span-2">
+        <div class="flex items-center justify-between gap-2">
+          <label :for="fieldId('university')" class="text-xs font-semibold text-slate-200">
+            University / Faculty
+          </label>
+          <span
+            class="text-[10px] font-mono tabular-nums"
+            :class="counterClass(modelValue.university.length, PROFILE_LIMITS.MAX_UNIVERSITY_LENGTH)"
+          >
+            {{ modelValue.university.length }}/{{ PROFILE_LIMITS.MAX_UNIVERSITY_LENGTH }}
+          </span>
+        </div>
+        <div class="relative">
+          <GraduationCap
+            :size="15"
+            class="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-500"
+            aria-hidden="true"
+          />
+          <input
+            :id="fieldId('university')"
+            ref="universityInputRef"
+            type="text"
+            autocomplete="organization"
+            :disabled="disabled"
+            :maxlength="PROFILE_LIMITS.MAX_UNIVERSITY_LENGTH"
+            :value="modelValue.university"
+            :aria-invalid="Boolean(errors.university)"
+            :aria-describedby="errors.university ? errorId('university') : undefined"
+            placeholder="e.g. Babeș-Bolyai University · Computer Science"
+            @input="patchCore('university', ($event.target as HTMLInputElement).value)"
+            class="w-full rounded-xl bg-slate-950/70 border py-2.5 pl-10 pr-3.5 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:ring-2 transition-colors disabled:opacity-50"
+            :class="
+              errors.university
+                ? 'border-rose-500/50 focus:ring-rose-500/40'
+                : `border-white/10 ${lensTheme.ring}`
+            "
+          />
+        </div>
+        <p
+          v-if="errors.university"
+          :id="errorId('university')"
+          role="alert"
+          class="flex items-center gap-1.5 text-xs text-rose-400"
+        >
+          <AlertCircle :size="13" class="shrink-0" aria-hidden="true" />
+          <span>{{ errors.university }}</span>
+        </p>
+      </div>
+    </div>
+
+    <!-- Global Presence Status (Native Radio Group + descriere live) -->
+    <fieldset class="space-y-2.5" :disabled="disabled">
+      <legend class="text-xs font-semibold text-slate-200">Global presence status</legend>
+      <div class="flex flex-wrap gap-2">
+        <label
+          v-for="option in PRESENCE_STATUS_OPTIONS"
+          :key="option.value"
+          :title="option.description"
+          class="relative inline-flex items-center gap-2 px-3 py-2 rounded-xl border text-xs font-medium transition-colors cursor-pointer select-none focus-within:ring-2"
+          :class="[
+            lensTheme.ring,
+            modelValue.presenceStatus === option.value
+              ? 'bg-slate-800 border-white/25 text-white shadow-sm'
+              : 'bg-slate-950/50 border-white/10 text-slate-400 hover:text-slate-200 hover:bg-slate-800/50',
+            disabled ? 'opacity-50 cursor-not-allowed' : '',
+          ]"
+        >
+          <input
+            type="radio"
+            :name="presenceName"
+            class="sr-only"
+            :value="option.value"
+            :checked="modelValue.presenceStatus === option.value"
+            @change="patchCore('presenceStatus', option.value)"
+          />
+          <span
+            class="w-2.5 h-2.5 rounded-full shrink-0"
+            :class="statusDotClass(option.value)"
+            aria-hidden="true"
+          />
+          <span>{{ option.label }}</span>
+        </label>
+      </div>
+
+      <p v-if="activePresenceOption?.description" class="text-[11px] text-slate-400">
+        {{ activePresenceOption.description }}
+      </p>
+    </fieldset>
+  </section>
+</template>

@@ -1,6 +1,6 @@
 <!-- frontend/src/components/layout/NavigationSidebar.vue -->
 <script setup lang="ts">
-import { ref, computed, watch } from 'vue';
+import { ref, computed, watch, nextTick } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import {
   Compass,
@@ -16,20 +16,22 @@ import SocialSidebarContent from '../social/SocialSidebarContent.vue';
 import DateSidebarContent from '../dating/DateSidebarContent.vue';
 import { useChatStore } from '../../stores/useChatStore';
 import { getLensTheme, getChatRouteNameForLens } from '../../utils/lensTheme';
-import type { ChatLens } from '../chat/ChatListView.vue';
+import type { ChatLens } from '../../types/chat';
 
 const props = defineProps<{
   activeLens: ChatLens;
 }>();
 
 const emit = defineEmits<{
-  (event: 'create-project'): void;
-  (event: 'open-project', id: number): void;
-  (event: 'project-options', id: number): void;
-  (event: 'open-group', id: number): void;
-  (event: 'open-all-groups'): void;
-  (event: 'open-likes'): void;
-  (event: 'open-chat', id: number, lens: string): void;
+  'create-project': [];
+  'open-project': [id: number];
+  'project-options': [id: number];
+  'open-group': [id: number];
+  'open-all-groups': [];
+  'open-likes': [];
+  'open-chat': [id: number, lens: ChatLens];
+  'open-profile': [];
+  'open-settings': [];
 }>();
 
 const route = useRoute();
@@ -38,8 +40,11 @@ const chatStore = useChatStore();
 
 const isCompactRoute = computed(() => route.meta.compactSidebar === true);
 const isManuallyExpanded = ref(false);
+const expandBtnRef = ref<HTMLButtonElement | null>(null);
+const collapseBtnRef = ref<HTMLButtonElement | null>(null);
 
-watch(isCompactRoute, () => {
+// Auto-collapse la schimbarea rutei (ex. deschiderea unui chat din sidebar expandat) sau a lentilei
+watch([isCompactRoute, () => props.activeLens, () => route.fullPath], () => {
   isManuallyExpanded.value = false;
 });
 
@@ -47,9 +52,10 @@ const isCollapsed = computed(() => isCompactRoute.value && !isManuallyExpanded.v
 
 const railTheme = computed(() => getLensTheme(props.activeLens));
 
-const unreadCount = computed(() =>
-  chatStore.getTotalUnreadMessages(props.activeLens)
-);
+const unreadCount = computed(() => {
+  const total = chatStore.getTotalUnreadMessages(props.activeLens);
+  return Number.isFinite(total) && total > 0 ? Math.floor(total) : 0;
+});
 
 const formattedUnread = computed(() =>
   unreadCount.value > 99 ? '99+' : String(unreadCount.value)
@@ -58,6 +64,18 @@ const formattedUnread = computed(() =>
 const hasActiveCall = computed(
   () => chatStore.activeCall?.lens === props.activeLens
 );
+
+const exploreRouteName = computed<'pro-home' | 'Social' | 'dating'>(() => {
+  if (props.activeLens === 'SOCIAL') return 'Social';
+  if (props.activeLens === 'DATE') return 'dating';
+  return 'pro-home';
+});
+
+const exploreButtonLabel = computed(() => {
+  if (props.activeLens === 'SOCIAL') return 'Social Feed';
+  if (props.activeLens === 'DATE') return 'Date Discover';
+  return 'Pro Explore';
+});
 
 const chatsButtonLabel = computed(() => {
   const parts = ['All Conversations'];
@@ -70,31 +88,45 @@ const isChatsActive = computed(
   () => route.name === getChatRouteNameForLens(props.activeLens)
 );
 
-const isExploreActive = computed(() => {
-  if (isChatsActive.value) return false;
-  if (props.activeLens === 'PRO') return route.path === '/pro';
-  if (props.activeLens === 'SOCIAL') return route.path === '/social';
-  return route.path === '/dating';
-});
+const isExploreActive = computed(
+  () => !isChatsActive.value && route.name === exploreRouteName.value
+);
 
 const goToExplore = () => {
-  if (props.activeLens === 'PRO') router.push('/pro');
-  else if (props.activeLens === 'SOCIAL') router.push('/social');
-  else router.push('/dating');
+  router.push({ name: exploreRouteName.value });
 };
 
 const goToChats = () => {
   router.push({ name: getChatRouteNameForLens(props.activeLens) });
 };
+
+const expandSidebar = () => {
+  isManuallyExpanded.value = true;
+  nextTick(() => collapseBtnRef.value?.focus());
+};
+
+const collapseSidebar = () => {
+  isManuallyExpanded.value = false;
+  nextTick(() => expandBtnRef.value?.focus());
+};
 </script>
 
 <template>
   <aside
-    class="h-full flex flex-col bg-slate-900/40 backdrop-blur-xl border-r border-white/10 select-none overflow-hidden relative z-20 transition-[width,padding] duration-200 ease-out"
+    aria-label="Primary sidebar"
+    class="h-full min-h-0 shrink-0 flex flex-col bg-slate-900/40 backdrop-blur-xl border-r border-white/10 select-none overflow-hidden relative z-20 transition-[width,padding] duration-200 ease-out motion-reduce:transition-none"
     :class="isCollapsed ? 'w-[76px] px-2.5 py-4 items-center gap-4' : 'w-72 p-4 gap-5'"
   >
     <!-- 1. USER PROFILE (Compact în Rail, complet pe sidebar expandat) -->
-    <UserMiniProfile :active-lens="activeLens" :collapsed="isCollapsed" />
+    <UserMiniProfile
+      :active-lens="activeLens"
+      :name="chatStore.currentUserName"
+      :avatar-url="chatStore.currentUserAvatarUrl"
+      :connection-status="chatStore.connectionStatus"
+      :collapsed="isCollapsed"
+      @open-profile="emit('open-profile')"
+      @open-settings="emit('open-settings')"
+    />
 
     <!-- 2A. MOD RAIL (Când ești în Split-View Conversations) -->
     <div v-if="isCollapsed" class="flex-1 flex flex-col items-center justify-between w-full min-h-0">
@@ -102,8 +134,9 @@ const goToChats = () => {
         <button
           type="button"
           @click="goToExplore"
-          title="Explore Workspace"
-          aria-label="Explore Workspace"
+          :title="exploreButtonLabel"
+          :aria-label="exploreButtonLabel"
+          :aria-current="isExploreActive ? 'page' : undefined"
           class="w-11 h-11 rounded-xl border flex items-center justify-center transition-all cursor-pointer outline-none focus-visible:ring-2"
           :class="[
             railTheme.focusVisibleRing,
@@ -122,6 +155,7 @@ const goToChats = () => {
           @click="goToChats"
           :title="chatsButtonLabel"
           :aria-label="chatsButtonLabel"
+          :aria-current="isChatsActive ? 'page' : undefined"
           class="relative w-11 h-11 rounded-xl border flex items-center justify-center transition-all cursor-pointer outline-none focus-visible:ring-2"
           :class="[
             railTheme.focusVisibleRing,
@@ -155,8 +189,10 @@ const goToChats = () => {
 
       <!-- Buton expandare manuală sidebar -->
       <button
+        ref="expandBtnRef"
         type="button"
-        @click="isManuallyExpanded = true"
+        @click="expandSidebar"
+        :aria-expanded="false"
         title="Expand sidebar"
         aria-label="Expand sidebar"
         class="w-11 h-11 rounded-xl border border-white/5 bg-slate-800/40 hover:bg-slate-800 text-slate-400 hover:text-white flex items-center justify-center transition-colors cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-slate-400"
@@ -169,8 +205,10 @@ const goToChats = () => {
     <template v-else>
       <button
         v-if="isCompactRoute"
+        ref="collapseBtnRef"
         type="button"
-        @click="isManuallyExpanded = false"
+        @click="collapseSidebar"
+        :aria-expanded="true"
         class="flex items-center justify-between px-3 py-1.5 -mt-2 rounded-xl bg-slate-800/50 hover:bg-slate-800 border border-white/5 text-xs font-medium text-slate-400 hover:text-white transition-colors cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-slate-400 shrink-0"
       >
         <span>Collapse sidebar</span>
@@ -228,5 +266,20 @@ const goToChats = () => {
 .badge-pop-leave-to {
   opacity: 0;
   transform: scale(0.6);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .lens-fade-enter-active,
+  .lens-fade-leave-active,
+  .badge-pop-enter-active,
+  .badge-pop-leave-active {
+    transition: none;
+  }
+  .lens-fade-enter-from,
+  .lens-fade-leave-to,
+  .badge-pop-enter-from,
+  .badge-pop-leave-to {
+    transform: none;
+  }
 }
 </style>
