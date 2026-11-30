@@ -1,6 +1,7 @@
 <!-- frontend/src/components/social/SocialSidebarContent.vue -->
 <script setup lang="ts">
 import { onMounted } from 'vue';
+import { useRouter } from 'vue-router';
 import { storeToRefs } from 'pinia';
 import SocialChatCard from './SocialChatCard.vue';
 import SocialGroupCard from './SocialGroupCard.vue';
@@ -13,12 +14,35 @@ const emit = defineEmits<{
   (event: 'open-chat', chatId: number): void;
 }>();
 
+const router = useRouter();
 const socialStore = useSocialStore();
 const { squads, sortedChats, activeFriendsCount, isLoading, connectionStatus } = storeToRefs(socialStore);
 
 onMounted(() => {
   socialStore.fetchSocialData();
 });
+
+const handleOpenAllGroups = () => {
+  emit('open-all-groups');
+  router.push({ name: 'social-groups' });
+};
+
+const handleOpenGroup = (squadId: number) => {
+  const squad = squads.value.find(s => s.id === squadId);
+  if (!squad) return;
+
+  emit('open-group', squadId);
+  const targetChatId = 5000 + squad.id;
+  router.push({ name: 'social-chats', params: { id: String(targetChatId) } });
+};
+
+const handleOpenChat = (chatId: number) => {
+  const selected = sortedChats.value.find(c => c.id === chatId);
+  if (!selected) return;
+
+  emit('open-chat', chatId);
+  router.push({ name: 'social-chats', params: { id: String(chatId) } });
+};
 </script>
 
 <template>
@@ -41,7 +65,7 @@ onMounted(() => {
     <div class="flex flex-col gap-2 p-4 rounded-[20px] bg-slate-800/30 backdrop-blur-md border border-white/[0.08] shadow-lg max-h-[38%] shrink-0 flex-none">
       <div class="flex justify-between items-center mb-1 shrink-0">
         <h3 class="text-xs font-semibold tracking-wide text-white uppercase">Groups</h3>
-        <button @click="emit('open-all-groups')" class="text-[10px] font-bold text-emerald-400 hover:text-emerald-300 transition-colors">See all</button>
+        <button @click="handleOpenAllGroups" class="text-[10px] font-bold text-emerald-400 hover:text-emerald-300 transition-colors cursor-pointer">See all</button>
       </div>
       
       <div v-if="isLoading" class="flex flex-col gap-3 pt-1">
@@ -64,7 +88,7 @@ onMounted(() => {
           :membersCount="squad.membersCount"
           :isJoined="squad.isJoined"
           :hasActivity="squad.hasActivity"
-          @click="(id) => emit('open-group', id)"
+          @click="handleOpenGroup"
           @join="(id) => socialStore.joinSquad(id)"
         />
       </div>
@@ -113,7 +137,7 @@ onMounted(() => {
           :hasMention="chat.hasMention"
           :isMuted="chat.isMuted"
           :isPinned="chat.isPinned"
-          @click="(id) => emit('open-chat', id)"
+          @click="handleOpenChat"
           @mute="(id) => socialStore.toggleMute(id)"
         />
       </transition-group>
