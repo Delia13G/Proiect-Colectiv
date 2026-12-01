@@ -1,4 +1,3 @@
-<!-- src/components/chat/ChatInput.vue -->
 <script setup lang="ts">
 import {
   ref,
@@ -9,6 +8,7 @@ import {
   computed,
   defineAsyncComponent,
   h,
+  useId,
 } from 'vue';
 import {
   Paperclip,
@@ -26,9 +26,9 @@ import AppTooltip from '../ui/AppTooltip.vue';
 import { useAudioRecorder } from '../../composables/useAudioRecorder';
 import { useChatDrafts } from '../../composables/useChatDrafts';
 import { getAvatarInitials, getAvatarTone } from '../../utils/avatar';
+import { sanitizeSafeUrl } from '../../utils/url';
 import type { ChatTheme } from '../../types/chat';
 
-// Atât JS-ul (+ dataset-ul emoji), cât și CSS-ul se încarcă lazy abia la deschiderea picker-ului
 const LazyEmojiPicker = defineAsyncComponent({
   loader: async () => {
     await import('vue3-emoji-picker/css');
@@ -85,7 +85,6 @@ export interface ChatEditPayload {
   text: string;
 }
 
-/** Date de prezentare pentru Reply — decuplate de modelul complet ChatMessage */
 export interface ChatReplyTarget {
   id: string | number;
   text?: string | null;
@@ -94,7 +93,6 @@ export interface ChatReplyTarget {
   attachmentLabel?: string | null;
 }
 
-/** Date de prezentare pentru Edit — decuplate de modelul complet ChatMessage */
 export interface ChatEditTarget {
   id: string | number;
   text: string;
@@ -238,13 +236,11 @@ export interface ChatInputProps {
   labels?: Partial<ChatInputLabels>;
 }
 
-// Comprimăm doar formate raster statice (lăsăm GIF-urile animate și SVG-urile intacte)
 const COMPRESSIBLE_IMAGE_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
+const COMPRESSION_CONCURRENCY = 3;
 const TYPING_IDLE_MS = 2500;
 const TYPING_HEARTBEAT_MS = 3000;
 const ERROR_AUTO_DISMISS_MS = 4500;
-
-let instanceSeq = 0;
 
 const props = withDefaults(defineProps<ChatInputProps>(), {
   chatId: 'default',
@@ -273,17 +269,16 @@ const emit = defineEmits<{
   typing: [status: boolean];
 }>();
 
-const instanceId = ++instanceSeq;
-const suggestionsListboxId = `chat-input-suggestions-${instanceId}`;
+const generatedId = useId();
+const suggestionsListboxId = `chat-input-suggestions-${generatedId}`;
 const getSuggestionOptionId = (index: number) =>
-  `chat-input-option-${instanceId}-${index}`;
+  `chat-input-option-${generatedId}-${index}`;
 
 const t = computed<ChatInputLabels>(() => ({
   ...DEFAULT_LABELS,
   ...props.labels,
 }));
 
-// --- STATE & REFS ---
 const messageText = ref('');
 const textareaRef = ref<HTMLTextAreaElement | null>(null);
 const fileInputRef = ref<HTMLInputElement | null>(null);
@@ -291,6 +286,12 @@ const emojiContainerRef = ref<HTMLElement | null>(null);
 const emojiButtonRef = ref<HTMLButtonElement | null>(null);
 const suggestionsPopupRef = ref<HTMLElement | null>(null);
 const sendRecordingBtnRef = ref<HTMLButtonElement | null>(null);
+const stagedRemoveBtnRefs = new Map<string, HTMLButtonElement>();
+
+const setStagedRemoveBtnRef = (id: string, el: unknown) => {
+  if (el instanceof HTMLButtonElement) stagedRemoveBtnRefs.set(id, el);
+  else stagedRemoveBtnRefs.delete(id);
+};
 
 const isEditing = computed(() => props.editingTarget !== null);
 const trimmedText = computed(() => messageText.value.trim());
@@ -300,7 +301,6 @@ const showCharCounter = computed(
   () => props.maxLength > 0 && charCount.value >= Math.floor(props.maxLength * 0.85)
 );
 
-// Anunț screen reader o singură dată la depășirea limitei (fără spam pe fiecare caracter)
 const limitAnnouncement = ref('');
 watch(isOverLimit, (over, wasOver) => {
   if (over) {
@@ -310,7 +310,6 @@ watch(isOverLimit, (over, wasOver) => {
   }
 });
 
-// Detectare pointer touch (SSR-safe) pentru comportamentul tastei Enter pe mobil vs. desktop
 const isCoarsePointer = ref(false);
 let coarseMediaQuery: MediaQueryList | null = null;
 
@@ -324,7 +323,6 @@ const shouldSendOnEnter = computed(() => {
   return !isCoarsePointer.value;
 });
 
-// --- FEEDBACK ERORI (auto-dismiss) ---
 const errorMessage = ref('');
 let errorTimeout: ReturnType<typeof setTimeout> | null = null;
 
@@ -345,7 +343,6 @@ const clearError = () => {
   }
 };
 
-// --- SHARED REACTIVE DRAFTS (sincronizat instant cu ChatListView) ---
 const {
   getDraft: getSharedDraft,
   setDraft: setSharedDraft,
@@ -371,7 +368,6 @@ const flushPendingDraft = (id: string | number = props.chatId) => {
   flushSharedDraft(id);
 };
 
-// --- TYPING INDICATOR CU HEARTBEAT ---
 let typingTimeout: ReturnType<typeof setTimeout> | null = null;
 let isCurrentlyTyping = false;
 let lastTypingEmitAt = 0;
@@ -412,11 +408,10 @@ const notifyTyping = () => {
   }, TYPING_IDLE_MS);
 };
 
-// --- TEXTAREA HELPERS ---
 const focusInput = (moveCursorToEnd = false) => {
   nextTick(() => {
     const el = textareaRef.value;
-    if (!el || props.disabled || isRecording.value) return;
+    if (!el || isComponentUnmounted || props.disabled || isRecording.value) return;
     el.focus();
     if (moveCursorToEnd) {
       const len = el.value.length;
@@ -450,7 +445,7 @@ const insertTextAtCursor = (snippet: string) => {
 
   nextTick(() => {
     adjustTextareaHeight();
-    if (textareaRef.value) {
+    if (textareaRef.value && !isComponentUnmounted) {
       textareaRef.value.focus();
       const newCursorPos = startPos + snippet.length;
       textareaRef.value.setSelectionRange(newCursorPos, newCursorPos);
@@ -458,15 +453,28 @@ const insertTextAtCursor = (snippet: string) => {
   });
 };
 
-// --- 1. EMOJI PICKER (LAZY) ---
 const showEmojiPicker = ref(false);
+
+watch(showEmojiPicker, (open) => {
+  if (!open) return;
+  nextTick(() => {
+    if (isComponentUnmounted || !showEmojiPicker.value) return;
+    const focusTarget =
+      emojiContainerRef.value?.querySelector<HTMLElement>(
+        'input, button, [tabindex]:not([tabindex="-1"])'
+      ) ?? emojiContainerRef.value;
+    focusTarget?.focus();
+  });
+});
 
 const handleEmojiEscape = (e: KeyboardEvent) => {
   if (!showEmojiPicker.value) return;
   e.preventDefault();
   e.stopPropagation();
   showEmojiPicker.value = false;
-  focusInput();
+  nextTick(() => {
+    if (!isComponentUnmounted) emojiButtonRef.value?.focus();
+  });
 };
 
 const onSelectEmoji = (emoji: { i: string }) => {
@@ -475,7 +483,6 @@ const onSelectEmoji = (emoji: { i: string }) => {
   insertTextAtCursor(emoji.i);
 };
 
-// --- 2. MENȚIUNI & COMENZI (ARIA Combobox + protecție mouse-steal) ---
 type SuggestionMode = 'mentions' | 'commands' | null;
 
 const suggestionMode = ref<SuggestionMode>(null);
@@ -515,7 +522,10 @@ const normalizedMentionUsers = computed<NormalizedMention[]>(() => {
             id: String(entry.id),
             username: entry.username.trim(),
             label: entry.name?.trim() || entry.username.trim(),
-            avatarUrl: entry.avatarUrl?.trim() || null,
+            avatarUrl: sanitizeSafeUrl(entry.avatarUrl, {
+              allowBlob: true,
+              allowRelative: true,
+            }),
           };
 
     if (!normalized.id || !normalized.username || seen.has(normalized.id)) continue;
@@ -571,7 +581,6 @@ const scrollActiveSuggestionIntoView = () => {
 };
 
 const onOptionPointerMove = (index: number, event: PointerEvent) => {
-  // Ignoră evenimentele sintetice declanșate de scroll-ul din tastatură sub un cursor nemișcat
   if (event.clientX === lastPointerX && event.clientY === lastPointerY) return;
   lastPointerX = event.clientX;
   lastPointerY = event.clientY;
@@ -632,7 +641,7 @@ const handleCursorMove = () => {
 };
 
 const handleKeyUp = (e: KeyboardEvent) => {
-  if (e.isComposing || e.keyCode === 229) return;
+  if (e.isComposing || e.key === 'Process') return;
   if (
     isSuggestionsOpen.value &&
     (e.key === 'ArrowDown' ||
@@ -667,7 +676,7 @@ const replaceWordAtCursor = (replacement: string) => {
 
   nextTick(() => {
     adjustTextareaHeight();
-    if (textareaRef.value) {
+    if (textareaRef.value && !isComponentUnmounted) {
       textareaRef.value.focus();
       const newCursor = rangeStart + replacement.length;
       textareaRef.value.setSelectionRange(newCursor, newCursor);
@@ -679,8 +688,7 @@ const insertMention = (user: NormalizedMention) => replaceWordAtCursor(`@${user.
 const insertCommand = (command: string) => replaceWordAtCursor(`${command} `);
 
 const handleKeyDown = (e: KeyboardEvent) => {
-  // Protecție IME (caractere compuse / diacritice)
-  if (e.isComposing || e.keyCode === 229) return;
+  if (e.isComposing || e.key === 'Process') return;
 
   if (isSuggestionsOpen.value) {
     const count = activeSuggestionCount.value;
@@ -699,13 +707,12 @@ const handleKeyDown = (e: KeyboardEvent) => {
     }
     if (e.key === 'Enter' || e.key === 'Tab') {
       e.preventDefault();
-      if (suggestionMode.value === 'mentions' && filteredUsers.value[selectedSuggestionIndex.value]) {
-        insertMention(filteredUsers.value[selectedSuggestionIndex.value]);
-      } else if (
-        suggestionMode.value === 'commands' &&
-        filteredCommands.value[selectedSuggestionIndex.value]
-      ) {
-        insertCommand(filteredCommands.value[selectedSuggestionIndex.value].command);
+      if (suggestionMode.value === 'mentions') {
+        const user = filteredUsers.value[selectedSuggestionIndex.value];
+        if (user) insertMention(user);
+      } else if (suggestionMode.value === 'commands') {
+        const cmd = filteredCommands.value[selectedSuggestionIndex.value];
+        if (cmd) insertCommand(cmd.command);
       }
       return;
     }
@@ -739,7 +746,6 @@ const handleKeyDown = (e: KeyboardEvent) => {
   }
 };
 
-// --- 3. STAGING, VALIDARE `accept` & COMPRESIE LAZY (Slot reservation sincron) ---
 const stagedFiles = ref<StagedFile[]>([]);
 const isCompressing = computed(() =>
   stagedFiles.value.some((item) => item.status === 'compressing')
@@ -836,11 +842,10 @@ const addFilesToStage = async (files: File[]) => {
 
   const session = stageSessionId;
 
-  // Rezervăm sincron slot-urile în stagedFiles pentru a elimina race condition-ul pe maxFiles
-  const pendingEntries = accepted.map((file) => {
+  const pendingEntries: StagedFile[] = accepted.map((file) => {
     const isImage = file.type.startsWith('image/');
     const needsCompression = isImage && COMPRESSIBLE_IMAGE_TYPES.has(file.type);
-    const entry: StagedFile = {
+    return {
       id: createFileId(),
       file,
       preview: isImage && !needsCompression ? URL.createObjectURL(file) : '',
@@ -848,28 +853,40 @@ const addFilesToStage = async (files: File[]) => {
       sizeLabel: formatFileSize(file.size),
       status: needsCompression ? 'compressing' : 'ready',
     };
-    return entry;
   });
 
   stagedFiles.value.push(...pendingEntries);
 
-  for (const entry of pendingEntries) {
-    if (entry.status !== 'compressing') continue;
+  const toCompress = pendingEntries.filter((entry) => entry.status === 'compressing');
+  const workerCount = Math.min(COMPRESSION_CONCURRENCY, toCompress.length);
+  let cursor = 0;
 
-    const compressed = await compressImage(entry.file);
-    if (isComponentUnmounted || session !== stageSessionId) return;
+  const runWorker = async () => {
+    while (cursor < toCompress.length) {
+      const entry = toCompress[cursor++];
+      if (!entry) break;
 
-    const idx = stagedFiles.value.findIndex((item) => item.id === entry.id);
-    // Utilizatorul a eliminat fișierul în timpul compresiei — nu creăm URL orfan
-    if (idx === -1) continue;
+      const compressed = await compressImage(entry.file);
+      if (isComponentUnmounted || session !== stageSessionId) return;
 
-    stagedFiles.value[idx] = {
-      ...stagedFiles.value[idx],
-      file: compressed,
-      preview: URL.createObjectURL(compressed),
-      sizeLabel: formatFileSize(compressed.size),
-      status: 'ready',
-    };
+      const idx = stagedFiles.value.findIndex((item) => item.id === entry.id);
+      if (idx === -1) continue;
+
+      const current = stagedFiles.value[idx];
+      if (!current) continue;
+
+      stagedFiles.value[idx] = {
+        ...current,
+        file: compressed,
+        preview: URL.createObjectURL(compressed),
+        sizeLabel: formatFileSize(compressed.size),
+        status: 'ready',
+      };
+    }
+  };
+
+  if (workerCount > 0) {
+    await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
   }
 
   if (!isComponentUnmounted && session === stageSessionId) {
@@ -890,12 +907,24 @@ const removeStagedFile = (id: string) => {
   if (index === -1) return;
   const [removed] = stagedFiles.value.splice(index, 1);
   if (removed?.preview) URL.revokeObjectURL(removed.preview);
+
+  nextTick(() => {
+    if (isComponentUnmounted) return;
+    if (stagedFiles.value.length === 0) {
+      focusInput();
+      return;
+    }
+    const neighbor = stagedFiles.value[Math.min(index, stagedFiles.value.length - 1)];
+    const btn = neighbor ? stagedRemoveBtnRefs.get(neighbor.id) : undefined;
+    if (btn) btn.focus();
+    else focusInput();
+  });
 };
 
 const handleFileUpload = (e: Event) => {
   const target = e.target as HTMLInputElement;
   if (target.files && target.files.length > 0) {
-    addFilesToStage(Array.from(target.files));
+    void addFilesToStage(Array.from(target.files));
   }
   target.value = '';
 };
@@ -903,29 +932,54 @@ const handleFileUpload = (e: Event) => {
 const handlePaste = (e: ClipboardEvent) => {
   if (props.disabled || isEditing.value || !props.allowAttachments) return;
   const files = e.clipboardData?.files;
-  if (files && files.length > 0) {
-    e.preventDefault();
-    addFilesToStage(Array.from(files));
-  }
+  if (!files || files.length === 0) return;
+
+  const hasPlainText = Boolean(e.clipboardData?.getData('text/plain'));
+  const hasHtml = Boolean(e.clipboardData?.getData('text/html'));
+  const isRichTextTableImage =
+    hasPlainText &&
+    hasHtml &&
+    files.length === 1 &&
+    Boolean(files[0]?.type.startsWith('image/'));
+
+  if (isRichTextTableImage) return;
+
+  e.preventDefault();
+  void addFilesToStage(Array.from(files));
 };
 
-// --- 4. LOGICĂ AUDIO (Cu protecție race condition pe permisiune & focus corect) ---
 const isStartingAudio = ref(false);
+let recordingChatId: string | number | null = null;
 
 const onAudioStop = (blob: Blob, duration: number, waveform: number[]) => {
-  if (isComponentUnmounted || props.disabled || !props.allowAudio) return;
+  const targetChatId = recordingChatId;
+  recordingChatId = null;
+
+  if (
+    isComponentUnmounted ||
+    props.disabled ||
+    !props.allowAudio ||
+    (targetChatId !== null && String(props.chatId) !== String(targetChatId))
+  ) {
+    return;
+  }
   emit('send', { type: 'audio', file: blob, duration, waveform });
 };
 
 const {
   start: startAudio,
   stop: stopAudio,
-  cancel: cancelAudio,
+  cancel: cancelAudioRaw,
   lock: lockAudio,
   isRecording,
   recordTime,
   audioFrequencies,
 } = useAudioRecorder(onAudioStop);
+
+const cancelAudio = () => {
+  recordingChatId = null;
+  cancelAudioRaw();
+};
 
 const toggleAudioRecording = async () => {
   if (
@@ -943,24 +997,26 @@ const toggleAudioRecording = async () => {
   closeSuggestions();
   isStartingAudio.value = true;
   const startedChatId = props.chatId;
+  recordingChatId = startedChatId;
 
   try {
     await startAudio();
-    // Dacă starea s-a schimbat cât dialogul de permisiune era deschis, anulăm imediat
     if (
       isComponentUnmounted ||
       props.disabled ||
       !props.allowAudio ||
       isEditing.value ||
-      props.chatId !== startedChatId
+      String(props.chatId) !== String(startedChatId)
     ) {
       if (isRecording.value) cancelAudio();
+      else recordingChatId = null;
       return;
     }
     if (isRecording.value) {
       lockAudio();
     }
   } catch {
+    recordingChatId = null;
     if (!isComponentUnmounted) {
       showError(t.value.errorMicrophone);
     }
@@ -970,7 +1026,9 @@ const toggleAudioRecording = async () => {
 };
 
 const handleRecordingKeydown = (e: KeyboardEvent) => {
-  if (!isRecording.value || e.defaultPrevented || e.repeat) return;
+  if (!isRecording.value || e.defaultPrevented || e.repeat || e.isComposing || e.key === 'Process') {
+    return;
+  }
   if (
     typeof document !== 'undefined' &&
     document.querySelector('[aria-modal="true"], dialog[open]')
@@ -985,7 +1043,6 @@ const handleRecordingKeydown = (e: KeyboardEvent) => {
   }
 
   if (e.key === 'Enter') {
-    // Dacă focusul e pe un buton (ex. Cancel sau Send), lăsăm click-ul nativ al butonului
     if (e.target instanceof HTMLButtonElement) return;
     e.preventDefault();
     stopAudio();
@@ -996,10 +1053,12 @@ watch(isRecording, (recording, wasRecording) => {
   if (typeof document === 'undefined') return;
   if (recording) {
     document.addEventListener('keydown', handleRecordingKeydown);
-    nextTick(() => sendRecordingBtnRef.value?.focus());
+    nextTick(() => {
+      if (!isComponentUnmounted) sendRecordingBtnRef.value?.focus();
+    });
   } else {
     document.removeEventListener('keydown', handleRecordingKeydown);
-    if (wasRecording && !isComponentUnmounted) {
+    if (wasRecording && !isComponentUnmounted && switchDepth === 0) {
       focusInput();
     }
   }
@@ -1017,14 +1076,12 @@ const clampFrequencyHeight = (freq: number) => {
   return Math.min(36, Math.max(4, safe));
 };
 
-// --- 5. DRAFTS, SCHIMBARE CONVERSAȚIE, EDIT & DISABLED ---
 let switchDepth = 0;
 
 watch(
   () => props.chatId,
   async (newId, oldId) => {
     switchDepth++;
-    // Salvăm sincron orice draft ne-scris pe conversația anterioară înainte de comutare
     if (!isEditing.value && oldId !== undefined) {
       flushPendingDraft(oldId);
     }
@@ -1064,14 +1121,16 @@ watch(
         focusInput(true);
       });
     } else if (prevTarget) {
-      // Restaurăm draft-ul nesalvat abia când părintele închide efectiv modul Edit
+      const exitedDuringSwitch = switchDepth > 0;
       switchDepth++;
       messageText.value = readDraft();
       nextTick(() => {
         if (messageText.value) adjustTextareaHeight();
         else resetTextareaHeight();
         switchDepth = Math.max(0, switchDepth - 1);
-        focusInput(true);
+        if (!exitedDuringSwitch) {
+          focusInput(true);
+        }
       });
     }
   },
@@ -1106,7 +1165,6 @@ watch(messageText, (val) => {
   }
 });
 
-// --- 6. TRIMITERE & EDITARE MESAJE ---
 const isEditUnchanged = computed(
   () => isEditing.value && trimmedText.value === (props.editingTarget?.text.trim() ?? '')
 );
@@ -1170,7 +1228,6 @@ const handleSend = () => {
   showEmojiPicker.value = false;
   closeSuggestions();
 
-  // În modul Edit NU resetăm textul preventiv — părintele închide editingTarget după succes
   if (isEditing.value && props.editingTarget) {
     emit('edit', {
       messageId: props.editingTarget.id,
@@ -1200,7 +1257,6 @@ const handleSend = () => {
   focusInput();
 };
 
-// --- 7. CLICK ÎN AFARĂ PENTRU POPUP-URI ---
 const handleOutsidePointerDown = (event: PointerEvent) => {
   const target = event.target as Node | null;
   if (!target) return;
@@ -1222,7 +1278,6 @@ const handleOutsidePointerDown = (event: PointerEvent) => {
   }
 };
 
-// --- 8. TEXTE DERIVATIVE PENTRU BANNER REPLY/EDIT ---
 const replyPreviewText = computed(() => {
   if (!props.replyingTo) return '';
   const text = props.replyingTo.text?.trim();
@@ -1254,7 +1309,6 @@ const placeholderText = computed(() => {
   return t.value.placeholder;
 });
 
-// --- LIFECYCLE & EXPOSE ---
 onMounted(() => {
   if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
     coarseMediaQuery = window.matchMedia('(pointer: coarse)');
@@ -1280,6 +1334,7 @@ onMounted(() => {
 
 onUnmounted(() => {
   isComponentUnmounted = true;
+  stagedRemoveBtnRefs.clear();
   flushPendingDraft();
   stopTypingImmediately();
   clearStagedFiles();
@@ -1302,7 +1357,6 @@ defineExpose({
   <footer
     class="bg-slate-900/80 backdrop-blur-xl border-t border-white/10 shrink-0 flex flex-col relative z-30"
   >
-    <!-- Banner Eroare Validare / Microfon (rămâne vizibil inclusiv în timpul înregistrării) -->
     <transition name="fade">
       <div
         v-if="errorMessage"
@@ -1324,7 +1378,6 @@ defineExpose({
       </div>
     </transition>
 
-    <!-- State Bar (Reply / Edit — rămâne vizibil inclusiv în timpul înregistrării) -->
     <transition name="fade">
       <div
         v-if="replyingTo || editingTarget"
@@ -1351,7 +1404,6 @@ defineExpose({
       </div>
     </transition>
 
-    <!-- Staging Area (Pre-Upload cu sloturi rezervate sincron) -->
     <div
       v-if="stagedFiles.length > 0"
       class="px-4 pt-3 pb-2 flex gap-3 overflow-x-auto scrollbar-hide border-b border-white/5 items-center"
@@ -1394,6 +1446,7 @@ defineExpose({
         </div>
 
         <button
+          :ref="(el) => setStagedRemoveBtnRef(item.id, el)"
           type="button"
           @click="removeStagedFile(item.id)"
           class="absolute top-1 right-1 p-1 bg-slate-900/85 hover:bg-rose-600 rounded-full text-white opacity-0 group-hover:opacity-100 focus-visible:opacity-100 [@media(hover:none)]:opacity-100 transition-all cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-white"
@@ -1404,7 +1457,6 @@ defineExpose({
       </div>
     </div>
 
-    <!-- UNIFIED SUGGESTIONS POPUP (Mentions / Slash Commands) -->
     <transition name="fade">
       <div
         v-if="isSuggestionsOpen"
@@ -1439,8 +1491,8 @@ defineExpose({
               :class="hasValidMentionAvatar(user) ? 'bg-slate-700' : getAvatarTone(user.label).surface"
             >
               <img
-                v-if="hasValidMentionAvatar(user)"
-                :src="user.avatarUrl ?? ''"
+                v-if="hasValidMentionAvatar(user) && user.avatarUrl"
+                :src="user.avatarUrl"
                 referrerpolicy="no-referrer"
                 @error="markMentionAvatarFailed(user)"
                 alt=""
@@ -1489,21 +1541,7 @@ defineExpose({
       </div>
     </transition>
 
-    <!-- LAZY EMOJI PICKER -->
-    <transition name="fade">
-      <div
-        v-if="allowEmoji && showEmojiPicker"
-        ref="emojiContainerRef"
-        @keydown.esc="handleEmojiEscape"
-        class="absolute bottom-full mb-2 left-4 md:left-12 z-50 shadow-2xl rounded-xl overflow-hidden border border-slate-700 max-w-[calc(100vw-2rem)]"
-      >
-        <LazyEmojiPicker :native="true" theme="dark" @select="onSelectEmoji" />
-      </div>
-    </transition>
-
-    <!-- MAIN INPUT BAR WRAPPER (Overlay-ul de recording acoperă strict această zonă) -->
     <div class="relative w-full">
-      <!-- RECORDING ACTIVE UI -->
       <div
         v-if="isRecording"
         class="absolute inset-0 bg-slate-900 z-40 flex items-center justify-between px-4 md:px-6 border-t border-rose-500/30 select-none"
@@ -1533,7 +1571,7 @@ defineExpose({
           <div
             v-for="(freq, i) in audioFrequencies"
             :key="i"
-            class="w-1 bg-rose-500 rounded-full transition-all duration-75"
+            class="w-1 bg-rose-500 rounded-full transition-all duration-75 motion-reduce:transition-none"
             :style="{ height: `${clampFrequencyHeight(freq)}px` }"
           />
         </div>
@@ -1546,7 +1584,7 @@ defineExpose({
             ref="sendRecordingBtnRef"
             type="button"
             @click="stopAudio"
-            class="w-11 h-11 md:w-10 md:h-10 rounded-full bg-rose-500 text-white flex items-center justify-center shrink-0 hover:scale-105 active:scale-95 transition-transform cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-rose-300"
+            class="w-11 h-11 md:w-10 md:h-10 rounded-full bg-rose-500 text-white flex items-center justify-center shrink-0 hover:scale-105 active:scale-95 transition-transform motion-reduce:transition-none motion-reduce:transform-none cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-rose-300"
             :aria-label="t.sendVoiceMessage"
           >
             <Send :size="16" class="ml-0.5" aria-hidden="true" />
@@ -1554,8 +1592,11 @@ defineExpose({
         </div>
       </div>
 
-      <!-- INPUT CONTROLS -->
-      <div class="p-3 md:p-4 flex items-end gap-2 max-w-5xl mx-auto w-full">
+      <div
+        :inert="isRecording"
+        :aria-hidden="isRecording ? 'true' : undefined"
+        class="p-3 md:p-4 flex items-end gap-2 max-w-5xl mx-auto w-full"
+      >
         <input
           v-if="allowAttachments"
           ref="fileInputRef"
@@ -1566,7 +1607,6 @@ defineExpose({
           multiple
         />
 
-        <!-- Textarea Wrapper (include Attach + Emoji + Textarea + Counter) -->
         <div
           class="flex-1 bg-slate-800/50 border rounded-2xl md:rounded-[24px] flex items-end px-1.5 md:px-2 py-1 focus-within:bg-slate-800 transition-all relative"
           :class="[
@@ -1576,7 +1616,6 @@ defineExpose({
             disabled && 'opacity-60',
           ]"
         >
-          <!-- Attach File -->
           <AppTooltip
             v-if="allowAttachments"
             class="shrink-0 mb-0.5"
@@ -1589,7 +1628,7 @@ defineExpose({
               type="button"
               :aria-disabled="isAttachDisabled ? 'true' : undefined"
               @click="onAttachClick"
-              class="min-w-[44px] min-h-[44px] md:min-w-[38px] md:min-h-[38px] flex items-center justify-center rounded-full transition-all outline-none focus-visible:ring-2 focus-visible:ring-slate-500"
+              class="min-w-[44px] min-h-[44px] md:min-w-[38px] md:min-h-[38px] flex items-center justify-center rounded-full transition-all motion-reduce:transition-none motion-reduce:transform-none outline-none focus-visible:ring-2 focus-visible:ring-slate-500"
               :class="
                 isAttachDisabled
                   ? 'opacity-40 cursor-not-allowed text-slate-400'
@@ -1601,7 +1640,6 @@ defineExpose({
             </button>
           </AppTooltip>
 
-          <!-- Emoji Button -->
           <AppTooltip
             v-if="allowEmoji"
             class="shrink-0 mb-0.5"
@@ -1647,7 +1685,6 @@ defineExpose({
             class="flex-1 bg-transparent border-none text-[13px] md:text-sm text-white placeholder:text-slate-500 focus:ring-0 resize-none overflow-y-auto min-h-[40px] py-2.5 px-2 outline-none scrollbar-hide disabled:cursor-not-allowed"
           />
 
-          <!-- Contor caractere (vizual; screen reader-ul anunță o singură dată la depășire) -->
           <span
             v-if="showCharCounter"
             class="text-[10px] font-mono tabular-nums pr-2 pb-2.5 shrink-0 select-none"
@@ -1661,7 +1698,6 @@ defineExpose({
           </span>
         </div>
 
-        <!-- Send / Save Edit Button -->
         <AppTooltip
           v-if="showSendButton"
           class="shrink-0 mb-1"
@@ -1675,7 +1711,7 @@ defineExpose({
             type="button"
             :aria-disabled="!canSend ? 'true' : undefined"
             @click="handleSend"
-            class="w-11 h-11 rounded-full text-white shadow-lg outline-none focus-visible:ring-2 focus-visible:ring-white/60 flex items-center justify-center transition-all"
+            class="w-11 h-11 rounded-full text-white shadow-lg outline-none focus-visible:ring-2 focus-visible:ring-white/60 flex items-center justify-center transition-all motion-reduce:transition-none motion-reduce:transform-none"
             :class="[
               theme.bg,
               canSend
@@ -1695,7 +1731,6 @@ defineExpose({
           </button>
         </AppTooltip>
 
-        <!-- Voice Record Button -->
         <AppTooltip
           v-else
           class="shrink-0 mb-1"
@@ -1708,7 +1743,7 @@ defineExpose({
             type="button"
             :disabled="disabled || isSending || isStartingAudio"
             @click="toggleAudioRecording"
-            class="w-11 h-11 rounded-full text-white shadow-lg outline-none focus-visible:ring-2 focus-visible:ring-white/60 flex items-center justify-center transition-all duration-200 cursor-pointer select-none enabled:hover:scale-110 enabled:active:scale-95 disabled:opacity-40 disabled:cursor-not-allowed"
+            class="w-11 h-11 rounded-full text-white shadow-lg outline-none focus-visible:ring-2 focus-visible:ring-white/60 flex items-center justify-center transition-all duration-200 motion-reduce:transition-none motion-reduce:transform-none cursor-pointer select-none enabled:hover:scale-110 enabled:active:scale-95 disabled:opacity-40 disabled:cursor-not-allowed"
             :class="theme.bg"
             :aria-label="t.recordVoiceMessage"
           >
@@ -1723,6 +1758,18 @@ defineExpose({
         </AppTooltip>
       </div>
     </div>
+
+    <transition name="fade">
+      <div
+        v-if="allowEmoji && showEmojiPicker"
+        ref="emojiContainerRef"
+        tabindex="-1"
+        @keydown.esc="handleEmojiEscape"
+        class="absolute bottom-full mb-2 left-4 md:left-12 z-50 shadow-2xl rounded-xl overflow-hidden border border-slate-700 max-w-[calc(100vw-2rem)] outline-none"
+      >
+        <LazyEmojiPicker :native="true" theme="dark" @select="onSelectEmoji" />
+      </div>
+    </transition>
   </footer>
 </template>
 
@@ -1746,5 +1793,16 @@ defineExpose({
 .mask-image-gradient {
   -webkit-mask-image: linear-gradient(90deg, transparent, black 10%, black 90%, transparent);
   mask-image: linear-gradient(90deg, transparent, black 10%, black 90%, transparent);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .fade-enter-active,
+  .fade-leave-active {
+    transition: none;
+  }
+  .fade-enter-from,
+  .fade-leave-to {
+    transform: none;
+  }
 }
 </style>

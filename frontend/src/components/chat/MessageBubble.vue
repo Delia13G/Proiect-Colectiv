@@ -1,11 +1,13 @@
-<!-- src/components/chat/MessageBubble.vue -->
 <script lang="ts">
 import type { ConnectionStatus } from './ChatHeader.vue';
 import type { MediaLightboxItem } from './MediaLightbox.vue';
-import type { ChatEntityId, ChatMessage, ChatTheme,ChatAttachmentKind } from '../../types/chat';
+import type {
+  ChatAttachmentKind,
+  ChatEntityId,
+  ChatMessage,
+  ChatTheme,
+} from '../../types/chat';
 
-// Singleton-uri la nivel de modul (partajate între toate bulele din listă)
-// -> un singur meniu deschis și un singur mesaj vocal activ la un moment dat
 let closeActiveMenu: (() => void) | null = null;
 let activeAudioEl: HTMLAudioElement | null = null;
 
@@ -70,15 +72,10 @@ export interface MessageBubbleProps {
   replyMessage?: ChatMessage | null;
   partnerName?: string;
   isGroup?: boolean;
-  /** True când mesajul anterior e de la același expeditor (ascunde avatarul/numele repetat). */
   isGrouped?: boolean;
-  /** False când mesajul următor e de la același expeditor (conectează colțurile și ascunde ora intermediară). */
   isLastInGroup?: boolean;
-  /** Evidențiere temporară la jump-to-reply / jump-to-message */
   isHighlighted?: boolean;
-  /** Termen căutat în conversație (evidențiat fără diacritice și fără v-html) */
   highlightQuery?: string;
-  /** Permite click pe @username pentru a deschide profilul colegului */
   interactiveMentions?: boolean;
   connectionStatus?: ConnectionStatus;
   currentUserId?: ChatEntityId;
@@ -122,7 +119,9 @@ import {
 } from 'lucide-vue-next';
 import AppTooltip from '../ui/AppTooltip.vue';
 import { getAvatarInitials, getAvatarTone } from '../../utils/avatar';
-
+import { copyTextToClipboard } from '../../utils/dom';
+import { foldText, splitHighlightedParts } from '../../utils/text';
+import { sanitizeSafeUrl, splitTrailingUrlPunctuation } from '../../utils/url';
 
 const DEFAULT_LABELS: MessageBubbleLabels = {
   deletedMessage: 'This message was deleted',
@@ -217,100 +216,11 @@ const isPendingOrFailed = computed(
 
 let isUnmounted = false;
 
-// ==========================================
-// 1. HELPERE SECURITATE URL & HIGHLIGHT UNICODE
-// ==========================================
-const sanitizeSafeUrl = (
-  raw: string | null | undefined,
-  options: { allowBlob?: boolean; allowRelative?: boolean } = {}
-): string | null => {
-  const trimmed = raw?.trim();
-  if (!trimmed || /[\u0000-\u001F\u007F]/.test(trimmed)) return null;
-
-  if (options.allowRelative && trimmed.startsWith('/') && !trimmed.startsWith('//')) {
-    return trimmed;
-  }
-
-  try {
-    const parsed = new URL(trimmed);
-    const protocol = parsed.protocol.toLowerCase();
-    if (protocol === 'https:' || protocol === 'http:') return parsed.href;
-    if (options.allowBlob && protocol === 'blob:') return trimmed;
-    return null;
-  } catch {
-    return null;
-  }
-};
-
-const foldText = (input: string): string =>
-  input
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .toLowerCase();
-
-interface HighlightPart {
-  text: string;
-  match: boolean;
-}
-
-const splitHighlightedParts = (text: string, foldedQuery: string): HighlightPart[] => {
-  if (!text) return [];
-  if (!foldedQuery) return [{ text, match: false }];
-
-  let folded = '';
-  const charMap: Array<{ start: number; end: number }> = [];
-
-  for (let i = 0; i < text.length; ) {
-    const codePoint = text.codePointAt(i);
-    const step = codePoint !== undefined && codePoint > 0xffff ? 2 : 1;
-    const rawChar = text.slice(i, i + step);
-    const foldedChar = rawChar
-      .normalize('NFD')
-      .replace(/[\u0300-\u036f]/g, '')
-      .toLowerCase();
-
-    for (let k = 0; k < foldedChar.length; k++) {
-      folded += foldedChar[k];
-      charMap.push({ start: i, end: i + step });
-    }
-    i += step;
-  }
-
-  const parts: HighlightPart[] = [];
-  let cursor = 0;
-  let searchFrom = 0;
-
-  while (searchFrom < folded.length) {
-    const idx = folded.indexOf(foldedQuery, searchFrom);
-    if (idx === -1) break;
-
-    const firstMap = charMap[idx];
-    const lastMap = charMap[idx + foldedQuery.length - 1];
-    if (!firstMap || !lastMap) break;
-
-    if (firstMap.start > cursor) {
-      parts.push({ text: text.slice(cursor, firstMap.start), match: false });
-    }
-    parts.push({ text: text.slice(firstMap.start, lastMap.end), match: true });
-    cursor = lastMap.end;
-    searchFrom = idx + foldedQuery.length;
-  }
-
-  if (cursor < text.length) {
-    parts.push({ text: text.slice(cursor), match: false });
-  }
-
-  return parts.length > 0 ? parts : [{ text, match: false }];
-};
-
 const foldedHighlightQuery = computed(() => foldText(props.highlightQuery.trim()));
 const highlightMarkClass = computed(
   () => props.theme.mark ?? 'bg-amber-400/35 text-amber-100 rounded px-0.5'
 );
 
-// ==========================================
-// 2. MENIU DROPDOWN (Container-aware flip, Keyboard A11y, Scroll close)
-// ==========================================
 const isMenuOpen = ref(false);
 const openMenuUpward = ref(false);
 const alignMenuRight = ref(false);
@@ -350,7 +260,9 @@ const closeMenu = (restoreFocus = false) => {
     closeActiveMenu = null;
   }
   if (restoreFocus) {
-    nextTick(() => menuTriggerRef.value?.focus());
+    nextTick(() => {
+      if (!isUnmounted) menuTriggerRef.value?.focus();
+    });
   }
 };
 
@@ -363,6 +275,13 @@ const handleOutsidePointerDown = (e: PointerEvent) => {
   if (target && menuRef.value?.contains(target)) return;
   closeMenu(false);
 };
+
+const getMenuFocusableItems = (): HTMLButtonElement[] =>
+  Array.from(
+    menuDropdownRef.value?.querySelectorAll<HTMLButtonElement>(
+      '[role="menuitem"], [role="menuitemcheckbox"]'
+    ) ?? []
+  );
 
 const handleMenuKeyDown = (e: KeyboardEvent) => {
   if (e.defaultPrevented || !isMenuOpen.value) return;
@@ -379,17 +298,16 @@ const handleMenuKeyDown = (e: KeyboardEvent) => {
     return;
   }
 
-  const items = Array.from(
-    menuDropdownRef.value?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]') ?? []
-  );
+  const items = getMenuFocusableItems();
   if (items.length === 0) return;
 
-  const currentIdx = items.indexOf(document.activeElement as HTMLButtonElement);
+  const active = document.activeElement as HTMLButtonElement | null;
+  const currentIdx = active ? items.indexOf(active) : -1;
 
-  if (e.key === 'ArrowDown') {
+  if (e.key === 'ArrowDown' || e.key === 'ArrowRight') {
     e.preventDefault();
     items[(currentIdx + 1) % items.length]?.focus();
-  } else if (e.key === 'ArrowUp') {
+  } else if (e.key === 'ArrowUp' || e.key === 'ArrowLeft') {
     e.preventDefault();
     items[(currentIdx - 1 + items.length) % items.length]?.focus();
   } else if (e.key === 'Home') {
@@ -408,7 +326,11 @@ watch(isMenuOpen, (open) => {
     scrollAncestor = findScrollContainer(menuTriggerRef.value);
     scrollAncestor?.addEventListener('scroll', handleContainerScroll, { passive: true });
     nextTick(() => {
-      menuDropdownRef.value?.querySelector<HTMLButtonElement>('[role="menuitem"]')?.focus();
+      if (isUnmounted) return;
+      const firstAction =
+        menuDropdownRef.value?.querySelector<HTMLButtonElement>('[role="menuitem"]') ??
+        getMenuFocusableItems()[0];
+      firstAction?.focus();
     });
   } else {
     detachMenuListeners();
@@ -439,7 +361,6 @@ const toggleMenu = () => {
     closeActiveMenu();
   }
 
-  // Calculează limitele față de containerul scrollabil (corect în split-view) intersectat cu viewport-ul
   const triggerRect = menuTriggerRef.value?.getBoundingClientRect();
   if (triggerRect && typeof window !== 'undefined') {
     const container = findScrollContainer(menuTriggerRef.value);
@@ -474,9 +395,6 @@ const toggleMenu = () => {
   closeActiveMenu = closeMenu;
 };
 
-// ==========================================
-// 3. ATAȘAMENTE NORMALIZATE (Single + Albume Foto + Fișiere Multiple)
-// ==========================================
 interface NormalizedAttachment {
   key: string;
   id: ChatEntityId;
@@ -574,7 +492,6 @@ const hasAttachmentContent = computed(
     props.message.type === 'attachments'
 );
 
-// Stare per imagine (loading / loaded / error) + sincronizare cache (Map ref, fără string ref în v-for)
 type ImageState = 'loading' | 'loaded' | 'error';
 const imageStates = ref<Record<string, ImageState>>({});
 const imageElRefs = new Map<string, HTMLImageElement>();
@@ -638,9 +555,6 @@ const handleImagePreview = (index: number) => {
   });
 };
 
-// ==========================================
-// 4. AUDIO PLAYER (Singleton, Scrubbing, Retry, Duration number | string)
-// ==========================================
 const safeAudioUrl = computed(() =>
   props.message.type === 'audio'
     ? sanitizeSafeUrl(props.message.attachment, { allowBlob: true, allowRelative: true })
@@ -655,6 +569,7 @@ const playbackRateIndex = ref(0);
 const audioError = ref(false);
 const isScrubbing = ref(false);
 let activeScrubPointerId: number | null = null;
+let pendingSeekTime: number | null = null;
 
 const parseDurationToSeconds = (raw?: number | string): number => {
   if (typeof raw === 'number') {
@@ -721,6 +636,19 @@ const normalizedWaveform = computed<number[]>(() => {
   return slice.map((val) => Math.max(22, Math.round((Math.max(0, val) / max) * 100)));
 });
 
+const applyPendingSeek = () => {
+  const audio = audioRef.value;
+  if (!audio || pendingSeekTime === null || audio.readyState < 1) return;
+  const maxDur =
+    Number.isFinite(audio.duration) && audio.duration > 0
+      ? audio.duration
+      : effectiveAudioDuration.value;
+  const clamped = maxDur > 0 ? Math.min(maxDur, Math.max(0, pendingSeekTime)) : pendingSeekTime;
+  audio.currentTime = clamped;
+  audioCurrentTime.value = clamped;
+  pendingSeekTime = null;
+};
+
 const toggleAudio = async () => {
   const audio = audioRef.value;
   if (!audio || !safeAudioUrl.value) return;
@@ -734,7 +662,6 @@ const toggleAudio = async () => {
     activeAudioEl.pause();
   }
 
-  // Permite retry după eroare temporară de rețea
   if (audioError.value) {
     audioError.value = false;
     audio.load();
@@ -743,10 +670,10 @@ const toggleAudio = async () => {
   audio.playbackRate = currentPlaybackRate.value;
   try {
     await audio.play();
+    applyPendingSeek();
     activeAudioEl = audio;
   } catch (err) {
     isPlayingAudio.value = false;
-    // AbortError apare legitim când alt player sau pause() întrerupe play()
     if (err instanceof DOMException && err.name === 'AbortError') return;
     audioError.value = true;
   }
@@ -766,8 +693,14 @@ const seekAudioByRatio = (ratio: number) => {
 
   const clamped = Math.min(1, Math.max(0, ratio));
   const nextTime = clamped * duration;
-  audio.currentTime = nextTime;
   audioCurrentTime.value = nextTime;
+
+  if (audio.readyState >= 1) {
+    audio.currentTime = nextTime;
+    pendingSeekTime = null;
+  } else {
+    pendingSeekTime = nextTime;
+  }
 };
 
 const seekFromPointerEvent = (event: PointerEvent) => {
@@ -801,6 +734,7 @@ const onScrubPointerEnd = (event: PointerEvent) => {
 };
 
 const handleProgressKeyDown = (event: KeyboardEvent) => {
+  if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
   const duration = effectiveAudioDuration.value;
   if (duration <= 0) return;
 
@@ -825,6 +759,7 @@ const onAudioLoadedMetadata = () => {
   if (Number.isFinite(dur) && dur > 0) {
     audioNaturalDuration.value = dur;
   }
+  applyPendingSeek();
 };
 
 const onAudioTimeUpdate = () => {
@@ -838,6 +773,7 @@ const onAudioTimeUpdate = () => {
 const onAudioEnded = () => {
   isPlayingAudio.value = false;
   audioCurrentTime.value = 0;
+  pendingSeekTime = null;
   if (activeAudioEl === audioRef.value) {
     activeAudioEl = null;
   }
@@ -853,12 +789,10 @@ watch(safeAudioUrl, () => {
   audioError.value = false;
   audioNaturalDuration.value = 0;
   audioCurrentTime.value = 0;
+  pendingSeekTime = null;
   isPlayingAudio.value = false;
 });
 
-// ==========================================
-// 5. PARSARE TEXT AVANSATĂ + RENDERER UNIC InlineRichText (XSS-safe)
-// ==========================================
 type InlineToken =
   | { type: 'text'; content: string }
   | { type: 'inline-code'; content: string }
@@ -870,7 +804,7 @@ type ContentBlock =
   | { type: 'inline'; tokens: InlineToken[] };
 
 const normalizedCurrentUsername = computed(() =>
-  props.currentUsername.trim().replace(/^@/, '').toLowerCase()
+  props.currentUsername.trim().replace(/^@+/, '').toLowerCase()
 );
 
 const isCodeSegment = (segment?: string): boolean =>
@@ -892,31 +826,7 @@ const parseInlineTokens = (text: string): InlineToken[] => {
     if (match[1]) {
       tokens.push({ type: 'inline-code', content: match[1].slice(1, -1) });
     } else if (match[2]) {
-      let url = match[2];
-      let trailing = '';
-
-      // Elimină punctuația și parantezele neechilibrate de la finalul URL-ului
-      while (url.length > 0) {
-        const lastChar = url[url.length - 1];
-        if (!lastChar) break;
-        if (/[.,;:!?"'`<>]/.test(lastChar)) {
-          trailing = lastChar + trailing;
-          url = url.slice(0, -1);
-          continue;
-        }
-        if (lastChar === ')' || lastChar === ']' || lastChar === '}') {
-          const openChar = lastChar === ')' ? '(' : lastChar === ']' ? '[' : '{';
-          const opens = url.split(openChar).length - 1;
-          const closes = url.split(lastChar).length - 1;
-          if (closes > opens) {
-            trailing = lastChar + trailing;
-            url = url.slice(0, -1);
-            continue;
-          }
-        }
-        break;
-      }
-
+      const { url, trailing } = splitTrailingUrlPunctuation(match[2]);
       const safeHref = sanitizeSafeUrl(url);
       if (safeHref) {
         tokens.push({ type: 'link', content: url, url: safeHref });
@@ -1003,7 +913,6 @@ const parsedCaptionTokens = computed<InlineToken[]>(() =>
     : []
 );
 
-// Mini-componentă internă tipizată pentru a elimina triplicarea randării inline
 const InlineRichText = defineComponent({
   name: 'InlineRichText',
   props: {
@@ -1102,53 +1011,27 @@ const InlineRichText = defineComponent({
   },
 });
 
-// ==========================================
-// 6. COPY CLIPBOARD CU FEEDBACK & ANUNȚ ARIA-LIVE
-// ==========================================
 const copiedCodeIndex = ref<number | null>(null);
 const copiedMessage = ref(false);
 const liveAnnouncement = ref('');
 let copyCodeTimer: ReturnType<typeof setTimeout> | null = null;
 let copyMsgTimer: ReturnType<typeof setTimeout> | null = null;
 
-const writeClipboard = async (text: string): Promise<boolean> => {
-  try {
-    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(text);
-    } else if (typeof document !== 'undefined') {
-      const temp = document.createElement('textarea');
-      temp.value = text;
-      temp.style.position = 'fixed';
-      temp.style.opacity = '0';
-      document.body.appendChild(temp);
-      temp.select();
-      document.execCommand('copy');
-      document.body.removeChild(temp);
-    } else {
-      return false;
-    }
-
-    if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
-      navigator.vibrate(25);
-    }
-    return true;
-  } catch {
-    return false;
-  }
-};
-
 const copyCodeBlock = async (content: string, index: number) => {
-  const ok = await writeClipboard(content);
-  if (!ok) return;
+  const ok = await copyTextToClipboard(content, 25);
+  if (!ok || isUnmounted) return;
   copiedCodeIndex.value = index;
   liveAnnouncement.value = '';
   await nextTick();
+  if (isUnmounted) return;
   liveAnnouncement.value = t.value.codeCopied;
 
   if (copyCodeTimer) clearTimeout(copyCodeTimer);
   copyCodeTimer = setTimeout(() => {
-    copiedCodeIndex.value = null;
-    liveAnnouncement.value = '';
+    if (!isUnmounted) {
+      copiedCodeIndex.value = null;
+      liveAnnouncement.value = '';
+    }
     copyCodeTimer = null;
   }, 2000);
 };
@@ -1156,26 +1039,26 @@ const copyCodeBlock = async (content: string, index: number) => {
 const copyMessageText = async () => {
   const text = props.message.text?.trim();
   if (!text) return;
-  const ok = await writeClipboard(props.message.text ?? '');
+  const ok = await copyTextToClipboard(props.message.text ?? '', 25);
   closeMenu(false);
-  if (!ok) return;
+  if (!ok || isUnmounted) return;
 
   copiedMessage.value = true;
   liveAnnouncement.value = '';
   await nextTick();
+  if (isUnmounted) return;
   liveAnnouncement.value = t.value.textCopiedAnnouncement;
 
   if (copyMsgTimer) clearTimeout(copyMsgTimer);
   copyMsgTimer = setTimeout(() => {
-    copiedMessage.value = false;
-    liveAnnouncement.value = '';
+    if (!isUnmounted) {
+      copiedMessage.value = false;
+      liveAnnouncement.value = '';
+    }
     copyMsgTimer = null;
   }, 1800);
 };
 
-// ==========================================
-// 7. GRUP, REPLY, REACȚII, TIMP & CONEXIUNE
-// ==========================================
 const senderDisplayName = computed(
   () => props.message.senderName?.trim() || props.partnerName.trim() || t.value.memberFallback
 );
@@ -1197,7 +1080,6 @@ watch(
       senderAvatarFailed.value = false;
       audioError.value = false;
 
-      // Reîncearcă imaginile care au eșuat offline
       const next: Record<string, ImageState> = { ...imageStates.value };
       let changed = false;
       for (const [key, state] of Object.entries(next)) {
@@ -1327,7 +1209,6 @@ const triggerAction = (action: 'reply' | 'edit' | 'delete' | 'retry') => {
   closeMenu(false);
 };
 
-// Colțuri conectate pentru bule grupate consecutiv
 const bubbleRadiusClass = computed(() => {
   if (props.message.isDeleted) return 'rounded-2xl';
   if (props.message.isMine) {
@@ -1351,13 +1232,11 @@ const showFooterRow = computed(
       copiedMessage.value)
 );
 
-// ==========================================
-// 8. LIFECYCLE & CLEANUP COMPLET
-// ==========================================
 onMounted(syncCachedImages);
 
 onUnmounted(() => {
   isUnmounted = true;
+  imageElRefs.clear();
   closeMenu(false);
   detachMenuListeners();
   if (copyCodeTimer) clearTimeout(copyCodeTimer);
@@ -1373,7 +1252,7 @@ onUnmounted(() => {
 
 <template>
   <div
-    class="flex w-full items-end gap-2 rounded-2xl transition-colors duration-500"
+    class="flex w-full items-end gap-2 rounded-2xl transition-colors duration-500 motion-reduce:transition-none"
     :class="[
       message.isMine ? 'justify-end' : 'justify-start',
       isHighlighted ? 'bg-white/10 ring-1 ring-white/20 px-2 py-1 -mx-2' : '',
@@ -1383,7 +1262,6 @@ onUnmounted(() => {
       {{ liveAnnouncement }}
     </span>
 
-    <!-- Avatar expeditor în chat de grup (ascuns pe mesaje consecutive grupate) -->
     <div v-if="isGroup && !message.isMine" class="w-8 shrink-0 self-start mt-1">
       <div
         v-if="!isGrouped"
@@ -1415,7 +1293,6 @@ onUnmounted(() => {
       class="max-w-[85%] md:max-w-[70%] flex flex-col gap-1 relative group"
       :class="message.isMine ? 'items-end' : 'items-start'"
     >
-      <!-- Nume expeditor în chat de grup -->
       <span
         v-if="isGroup && !message.isMine && !isGrouped && !message.isDeleted"
         class="text-[11px] font-semibold text-slate-400 px-1.5"
@@ -1427,7 +1304,6 @@ onUnmounted(() => {
         class="flex items-start gap-1 max-w-full"
         :class="message.isMine ? 'flex-row-reverse' : 'flex-row'"
       >
-        <!-- BULA DE MESAJ -->
         <div
           class="px-3.5 py-2.5 text-[13px] shadow-sm relative min-w-0 transition-shadow"
           :class="[
@@ -1441,7 +1317,6 @@ onUnmounted(() => {
             message.status === 'sending' ? 'opacity-80' : '',
           ]"
         >
-          <!-- MESAJ ȘTERS -->
           <div
             v-if="message.isDeleted"
             class="flex items-center gap-2 italic text-[12px] opacity-75 py-0.5"
@@ -1451,7 +1326,6 @@ onUnmounted(() => {
           </div>
 
           <template v-else>
-            <!-- REPLY PREVIEW (Clickabil -> jump la mesajul original) -->
             <button
               v-if="replyMessage"
               type="button"
@@ -1471,7 +1345,6 @@ onUnmounted(() => {
               </span>
             </button>
 
-            <!-- 1. CONȚINUT TEXT (Blocuri de cod + InlineRichText) -->
             <template v-if="message.type === 'text'">
               <template v-for="(block, bIdx) in parsedBlocks" :key="bIdx">
                 <div
@@ -1517,7 +1390,6 @@ onUnmounted(() => {
               </template>
             </template>
 
-            <!-- 2. CONȚINUT AUDIO (Player complet cu Scrubbing, Retry și Viteză) -->
             <div v-else-if="message.type === 'audio'" class="flex items-center gap-2.5 w-56 md:w-64 py-0.5">
               <audio
                 v-if="safeAudioUrl"
@@ -1537,7 +1409,7 @@ onUnmounted(() => {
                 type="button"
                 :disabled="!safeAudioUrl"
                 @click="toggleAudio"
-                class="w-10 h-10 md:w-9 md:h-9 rounded-full bg-white/20 hover:bg-white/30 active:scale-95 flex items-center justify-center shrink-0 transition-all cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-white/60 disabled:opacity-40 disabled:cursor-not-allowed"
+                class="w-10 h-10 md:w-9 md:h-9 rounded-full bg-white/20 hover:bg-white/30 active:scale-95 flex items-center justify-center shrink-0 transition-all motion-reduce:transition-none motion-reduce:transform-none cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-white/60 disabled:opacity-40 disabled:cursor-not-allowed"
                 :aria-label="
                   audioError ? t.retryVoice : isPlayingAudio ? t.pauseVoice : t.playVoice
                 "
@@ -1580,7 +1452,7 @@ onUnmounted(() => {
                     <span
                       v-for="(barHeight, barIdx) in normalizedWaveform"
                       :key="barIdx"
-                      class="flex-1 rounded-full transition-colors duration-75 pointer-events-none"
+                      class="flex-1 rounded-full transition-colors duration-75 motion-reduce:transition-none pointer-events-none"
                       :class="
                         ((barIdx + 1) / normalizedWaveform.length) * 100 <= audioProgress
                           ? 'bg-white'
@@ -1595,7 +1467,7 @@ onUnmounted(() => {
                     class="w-full h-1.5 bg-black/25 rounded-full overflow-hidden relative pointer-events-none"
                   >
                     <div
-                      class="absolute top-0 left-0 h-full bg-white/90 transition-all duration-75"
+                      class="absolute top-0 left-0 h-full bg-white/90 transition-all duration-75 motion-reduce:transition-none"
                       :style="{ width: `${audioProgress}%` }"
                     />
                   </div>
@@ -1618,9 +1490,7 @@ onUnmounted(() => {
               </div>
             </div>
 
-            <!-- 3. ATAȘAMENTE (Single imagine/fișier + Albume 2..N poze + Loturi fișiere + Caption) -->
             <div v-else-if="hasAttachmentContent" class="flex flex-col gap-2">
-              <!-- A. Imagini (Single sau Album Grid) -->
               <template v-if="imageAttachments.length === 1 && imageAttachments[0]">
                 <button
                   type="button"
@@ -1660,7 +1530,7 @@ onUnmounted(() => {
                     loading="lazy"
                     decoding="async"
                     draggable="false"
-                    class="max-w-[240px] md:max-w-xs max-h-72 rounded-xl object-cover shadow-sm transition-all duration-200 group-hover/img:brightness-95"
+                    class="max-w-[240px] md:max-w-xs max-h-72 rounded-xl object-cover shadow-sm transition-all duration-200 motion-reduce:transition-none group-hover/img:brightness-95"
                     :class="
                       getImageState(imageAttachments[0].key) === 'loaded'
                         ? 'opacity-100'
@@ -1714,11 +1584,10 @@ onUnmounted(() => {
                     loading="lazy"
                     decoding="async"
                     draggable="false"
-                    class="w-full h-full object-cover transition-all duration-200 group-hover/img:brightness-95"
+                    class="w-full h-full object-cover transition-all duration-200 motion-reduce:transition-none group-hover/img:brightness-95"
                     :class="getImageState(img.key) === 'loaded' ? 'opacity-100' : 'opacity-0'"
                   />
 
-                  <!-- Overlay +N pe al 4-lea tile când albumul are > 4 poze -->
                   <span
                     v-if="imgIdx === 3 && overflowImageCount > 0"
                     class="absolute inset-0 bg-slate-950/65 backdrop-blur-[1px] flex items-center justify-center text-lg font-bold text-white"
@@ -1729,7 +1598,6 @@ onUnmounted(() => {
                 </button>
               </div>
 
-              <!-- Fallback explicit când un mesaj de tip image nu are niciun URL valid -->
               <div
                 v-else-if="message.type === 'image' && imageAttachments.length === 0"
                 class="w-52 h-28 rounded-xl bg-black/20 flex flex-col items-center justify-center gap-1.5 text-white/60 text-xs px-4"
@@ -1738,7 +1606,6 @@ onUnmounted(() => {
                 <span>{{ t.imageUnavailable }}</span>
               </div>
 
-              <!-- B. Fișiere (1 sau mai multe) -->
               <div v-if="fileAttachments.length > 0" class="flex flex-col gap-1.5">
                 <div
                   v-for="file in fileAttachments"
@@ -1773,7 +1640,6 @@ onUnmounted(() => {
                 </div>
               </div>
 
-              <!-- C. Caption opțional (același InlineRichText) -->
               <p
                 v-if="parsedCaptionTokens.length > 0"
                 class="text-[13px] px-0.5 leading-relaxed whitespace-pre-wrap break-words"
@@ -1792,7 +1658,6 @@ onUnmounted(() => {
           </template>
         </div>
 
-        <!-- Meniu Dropdown (auto-flip container-aware + keyboard A11y + touch 44x44px) -->
         <div v-if="!message.isDeleted" ref="menuRef" class="relative pt-0.5 shrink-0">
           <button
             ref="menuTriggerRef"
@@ -1801,7 +1666,7 @@ onUnmounted(() => {
             aria-haspopup="menu"
             :aria-expanded="isMenuOpen"
             :aria-label="t.messageActionsAriaLabel"
-            class="min-w-[40px] min-h-[40px] md:min-w-[28px] md:min-h-[28px] flex items-center justify-center rounded-full text-slate-400 hover:text-white hover:bg-slate-800 transition-all cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-slate-500 focus-visible:opacity-100 [@media(hover:none)]:opacity-100"
+            class="min-w-[40px] min-h-[40px] md:min-w-[28px] md:min-h-[28px] flex items-center justify-center rounded-full text-slate-400 hover:text-white hover:bg-slate-800 transition-all motion-reduce:transition-none cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-slate-500 focus-visible:opacity-100 [@media(hover:none)]:opacity-100"
             :class="
               isMenuOpen ? 'opacity-100 bg-slate-800 text-white' : 'opacity-0 group-hover:opacity-100'
             "
@@ -1821,7 +1686,6 @@ onUnmounted(() => {
                 openMenuUpward ? 'bottom-full mb-1.5' : 'top-full mt-1',
               ]"
             >
-              <!-- Quick reactions (ascunse pe mesaje sending/failed; marchează reacțiile active) -->
               <div
                 v-if="!isPendingOrFailed"
                 class="flex justify-between px-2 py-1.5 border-b border-slate-700/60 bg-slate-700/25"
@@ -1830,9 +1694,10 @@ onUnmounted(() => {
                   v-for="emo in QUICK_REACTIONS"
                   :key="emo"
                   type="button"
-                  :aria-pressed="myReactionsSet.has(emo)"
+                  role="menuitemcheckbox"
+                  :aria-checked="myReactionsSet.has(emo)"
                   @click="handleReaction(emo)"
-                  class="w-8 h-8 md:w-7 md:h-7 rounded-lg hover:bg-slate-700/80 hover:scale-110 active:scale-95 flex items-center justify-center transition-all cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-slate-400"
+                  class="w-8 h-8 md:w-7 md:h-7 rounded-lg hover:bg-slate-700/80 hover:scale-110 active:scale-95 flex items-center justify-center transition-all motion-reduce:transition-none motion-reduce:transform-none cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-slate-400"
                   :class="myReactionsSet.has(emo) ? `bg-slate-700 ring-1 ${theme.border}` : ''"
                   :aria-label="t.reactWithAriaLabel(emo, myReactionsSet.has(emo))"
                 >
@@ -1840,7 +1705,6 @@ onUnmounted(() => {
                 </button>
               </div>
 
-              <!-- Actions -->
               <div class="py-1">
                 <button
                   v-if="message.isMine && message.status === 'failed'"
@@ -1902,7 +1766,6 @@ onUnmounted(() => {
         </div>
       </div>
 
-      <!-- REACȚII -->
       <div
         v-if="formattedReactions.length > 0 && !message.isDeleted"
         class="flex flex-wrap gap-1 z-10"
@@ -1930,10 +1793,9 @@ onUnmounted(() => {
         </button>
       </div>
 
-      <!-- FOOTER MESAJ: TIMP, STATUS LIVRARE, COPIED & RETRY -->
       <div
         v-if="showFooterRow"
-        class="flex items-center gap-1.5 px-1 transition-opacity"
+        class="flex items-center gap-1.5 px-1 transition-opacity motion-reduce:transition-none"
         :class="
           message.status === 'failed' || copiedMessage
             ? 'opacity-100'
@@ -1953,30 +1815,38 @@ onUnmounted(() => {
         </time>
 
         <template v-if="message.isMine">
-          <Clock
+          <span
             v-if="message.status === 'sending'"
-            :size="11"
-            class="text-slate-500"
-            :aria-label="t.statusSending"
-          />
-          <Check
+            class="inline-flex items-center"
+            :title="t.statusSending"
+          >
+            <Clock :size="11" class="text-slate-500" aria-hidden="true" />
+            <span class="sr-only">{{ t.statusSending }}</span>
+          </span>
+          <span
             v-else-if="message.status === 'sent'"
-            :size="12"
-            class="text-slate-500"
-            :aria-label="t.statusSent"
-          />
-          <CheckCheck
+            class="inline-flex items-center"
+            :title="t.statusSent"
+          >
+            <Check :size="12" class="text-slate-500" aria-hidden="true" />
+            <span class="sr-only">{{ t.statusSent }}</span>
+          </span>
+          <span
             v-else-if="message.status === 'delivered'"
-            :size="12"
-            class="text-slate-500"
-            :aria-label="t.statusDelivered"
-          />
-          <CheckCheck
+            class="inline-flex items-center"
+            :title="t.statusDelivered"
+          >
+            <CheckCheck :size="12" class="text-slate-500" aria-hidden="true" />
+            <span class="sr-only">{{ t.statusDelivered }}</span>
+          </span>
+          <span
             v-else-if="message.status === 'read'"
-            :size="12"
-            :class="theme.text"
-            :aria-label="t.statusRead"
-          />
+            class="inline-flex items-center"
+            :title="t.statusRead"
+          >
+            <CheckCheck :size="12" :class="theme.text" aria-hidden="true" />
+            <span class="sr-only">{{ t.statusRead }}</span>
+          </span>
           <button
             v-else-if="message.status === 'failed'"
             type="button"
@@ -2020,5 +1890,16 @@ onUnmounted(() => {
 .fade-fast-leave-to {
   opacity: 0;
   transform: translateY(-4px) scale(0.96);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .fade-fast-enter-active,
+  .fade-fast-leave-active {
+    transition: none;
+  }
+  .fade-fast-enter-from,
+  .fade-fast-leave-to {
+    transform: none;
+  }
 }
 </style>

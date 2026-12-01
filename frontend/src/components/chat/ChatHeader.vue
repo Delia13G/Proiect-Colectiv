@@ -1,4 +1,3 @@
-<!-- src/components/chat/ChatHeader.vue -->
 <script setup lang="ts">
 import {
   ref,
@@ -26,20 +25,19 @@ import {
 } from 'lucide-vue-next';
 import AppTooltip from '../ui/AppTooltip.vue';
 import { getAvatarInitials, getAvatarTone } from '../../utils/avatar';
-import type { ChatTheme } from '../../types/chat';
+import { getPresenceDotClass } from '../../utils/presence';
+import { sanitizeSafeUrl } from '../../utils/url';
+import type { ChatPresenceStatus, ChatTheme } from '../../types/chat';
 
-export type PresenceStatus = 'online' | 'away' | 'busy' | 'dnd' | 'offline';
+export type PresenceStatus = ChatPresenceStatus;
 export type ConnectionStatus = 'connected' | 'reconnecting' | 'offline';
 export type BackButtonVisibility = 'auto' | 'always' | 'never';
 
-/** Date strict de prezentare — complet decuplate de ChatUser / GroupChat */
 export interface ChatHeaderSubject {
   title: string;
-  /** Text sub titlu (ex. "12 membri", "Last seen 5m ago"). Dacă lipsește, se folosește label-ul pentru `presence`. */
   subtitle?: string | null;
   avatarUrl?: string | null;
   presence?: PresenceStatus | null;
-  /** Ex. "Typing" (1-la-1) sau "Ana is typing" (grup) */
   typingText?: string | null;
   isMuted?: boolean;
   highlightSubtitle?: boolean;
@@ -56,7 +54,6 @@ export type ActiveCallState =
       status: 'active';
       type: 'voice' | 'video';
       inCurrentChat: boolean;
-      /** Durată formatată, ex. "04:12" (relevantă când inCurrentChat este true) */
       duration?: string;
     };
 
@@ -150,6 +147,9 @@ export interface ChatHeaderProps {
   labels?: ChatHeaderLabelOverrides;
 }
 
+const TYPING_ANNOUNCE_COOLDOWN_MS = 6000;
+const ANNOUNCEMENT_CLEAR_MS = 3000;
+
 const props = withDefaults(defineProps<ChatHeaderProps>(), {
   isLoading: false,
   connectionStatus: 'connected',
@@ -174,11 +174,19 @@ const emit = defineEmits<{
 
 const slots = useSlots();
 
-// Focus management expus părintelui (ex. la închiderea meniului / căutării cu Escape)
 const backBtnRef = ref<HTMLButtonElement | null>(null);
 const profileBtnRef = ref<HTMLButtonElement | null>(null);
 const searchBtnRef = ref<HTMLButtonElement | null>(null);
 const optionsBtnRef = ref<HTMLButtonElement | null>(null);
+const imgRef = ref<HTMLImageElement | null>(null);
+
+const isMac = ref(false);
+const liveAnnouncement = ref('');
+
+let isUnmounted = false;
+let announcementSeq = 0;
+let announcementTimer: ReturnType<typeof setTimeout> | null = null;
+let lastTypingAnnouncedAt = 0;
 
 defineExpose({
   focusBackButton: () => backBtnRef.value?.focus(),
@@ -187,7 +195,6 @@ defineExpose({
   focusOptionsButton: () => optionsBtnRef.value?.focus(),
 });
 
-// Etichete i18n cu merge pe `presence`
 const t = computed<ChatHeaderLabels>(() => ({
   ...DEFAULT_LABELS,
   ...props.labels,
@@ -199,10 +206,9 @@ const t = computed<ChatHeaderLabels>(() => ({
 
 const showContent = computed(() => !props.isLoading && props.subject !== null);
 const title = computed(() => props.subject?.title.trim() ?? '');
-const avatarUrl = computed<string | null>(() => {
-  const trimmed = props.subject?.avatarUrl?.trim();
-  return trimmed ? trimmed : null;
-});
+const avatarUrl = computed<string | null>(() =>
+  sanitizeSafeUrl(props.subject?.avatarUrl, { allowBlob: true, allowRelative: true })
+);
 const presence = computed<PresenceStatus | null>(() => props.subject?.presence ?? null);
 const typingText = computed(() => props.subject?.typingText?.trim() ?? '');
 const isMuted = computed(() => Boolean(props.subject?.isMuted));
@@ -212,17 +218,16 @@ const safeUnreadCount = computed(() => {
   return Number.isFinite(value) && value > 0 ? Math.floor(value) : 0;
 });
 
-// Stări panouri
 const profilePanel = computed(() => props.panels.profile);
 const searchPanel = computed(() => props.panels.search);
 const optionsPanel = computed(() => props.panels.options);
 
-// Shortcut Ctrl+F / Cmd+F (SSR-safe, protecție platformă, key-repeat și modale deschise)
-const isMac = ref(false);
 const searchShortcutLabel = computed(() => (isMac.value ? '⌘F' : 'Ctrl+F'));
 
 const onKeyDown = (event: KeyboardEvent) => {
-  if (event.defaultPrevented || event.repeat) return;
+  if (event.defaultPrevented || event.repeat || event.isComposing || event.key === 'Process') {
+    return;
+  }
   if (!props.enableShortcuts || !props.showSearch || !showContent.value) return;
   if (
     typeof document !== 'undefined' &&
@@ -241,9 +246,7 @@ const onKeyDown = (event: KeyboardEvent) => {
   }
 };
 
-// Gestionare imagine avatar + sincronizare cache browser (cu gardă anti-race)
 type ImageState = 'loading' | 'loaded' | 'error';
-const imgRef = ref<HTMLImageElement | null>(null);
 const imageState = ref<ImageState>(avatarUrl.value ? 'loading' : 'error');
 
 const syncCachedImage = async () => {
@@ -286,22 +289,12 @@ const avatarSurfaceClass = computed(() => {
   return `${tone.surface} ${tone.border}`;
 });
 
-// Conexiune, prezență și rândul de status
 const isConnected = computed(() => props.connectionStatus === 'connected');
 const showPresenceDot = computed(() => presence.value !== null);
 
-const PRESENCE_DOT_CLASSES: Record<PresenceStatus, string> = {
-  online: 'bg-emerald-500',
-  away: 'bg-amber-400',
-  busy: 'bg-rose-500',
-  dnd: 'bg-rose-500',
-  offline: 'bg-slate-500',
-};
-
-const presenceDotClass = computed(() => {
-  if (!isConnected.value || !presence.value) return 'bg-slate-500';
-  return PRESENCE_DOT_CLASSES[presence.value];
-});
+const presenceDotClass = computed(() =>
+  getPresenceDotClass(presence.value, isConnected.value)
+);
 
 const showTypingIndicator = computed(() => isConnected.value && Boolean(typingText.value));
 
@@ -343,7 +336,6 @@ const statusTextClass = computed(() => {
   return 'text-slate-400';
 });
 
-// Logică apeluri bazată pe Discriminated Unions (fără stări contradictorii)
 const voiceCapability = computed<CallCapability>(
   () => props.calls.voice ?? { status: 'available' }
 );
@@ -438,7 +430,6 @@ const onVideoCallClick = () => {
   emit('videoCall');
 };
 
-// Back button, aliniere profil și verificare reală de conținut în slotul #actions
 const showBackButton = computed(() => props.backButton !== 'never');
 const backButtonVisibilityClass = computed(() =>
   props.backButton === 'always' ? 'flex' : 'flex md:hidden'
@@ -470,7 +461,6 @@ const hasLeftActions = computed(
   () => props.showSearch || showVoiceCall.value || showVideoCall.value || hasCustomActions.value
 );
 
-// Etichete ARIA complete (includ statusul vizibil pentru utilizatorii de screen reader)
 const backAriaLabel = computed(() =>
   safeUnreadCount.value > 0
     ? `${t.value.backToChatList}, ${t.value.unreadChats(safeUnreadCount.value)}`
@@ -486,16 +476,6 @@ const profileAriaLabel = computed(() => {
   return details.length > 0 ? `${base}, ${details.join(', ')}` : base;
 });
 
-// Anunțuri aria-live: tranziții de rețea + throttle pe typing (fără race conditions)
-const TYPING_ANNOUNCE_COOLDOWN_MS = 6000;
-const ANNOUNCEMENT_CLEAR_MS = 3000;
-
-const liveAnnouncement = ref('');
-let isUnmounted = false;
-let announcementSeq = 0;
-let announcementTimer: ReturnType<typeof setTimeout> | null = null;
-let lastTypingAnnouncedAt = 0;
-
 const pushLiveAnnouncement = async (message: string, autoClear = true) => {
   const seq = ++announcementSeq;
   if (announcementTimer) {
@@ -503,7 +483,6 @@ const pushLiveAnnouncement = async (message: string, autoClear = true) => {
     announcementTimer = null;
   }
 
-  // Reset scurt pentru a garanta re-anunțarea în screen reader dacă mesajul se repetă
   liveAnnouncement.value = '';
   await nextTick();
   if (isUnmounted || seq !== announcementSeq) return;
@@ -528,7 +507,6 @@ watch(
       pushLiveAnnouncement(t.value.waitingForNetwork, false);
     } else if (nextStatus === 'connected' && prevStatus && prevStatus !== 'connected') {
       pushLiveAnnouncement(t.value.connected, true);
-      // Reîncearcă avatarul dacă a eșuat cât timp aplicația era offline
       if (avatarUrl.value && imageState.value === 'error') {
         imageState.value = 'loading';
         syncCachedImage();
@@ -555,14 +533,20 @@ watch([showTypingIndicator, typingText], ([isTypingNow, text]) => {
 });
 
 onMounted(() => {
-  isMac.value = /Mac|iPhone|iPad|iPod/i.test(navigator.userAgent);
+  if (typeof navigator !== 'undefined') {
+    isMac.value = /Mac|iPhone|iPad|iPod/i.test(navigator.userAgent);
+  }
   syncCachedImage();
-  window.addEventListener('keydown', onKeyDown);
+  if (typeof window !== 'undefined') {
+    window.addEventListener('keydown', onKeyDown);
+  }
 });
 
 onUnmounted(() => {
   isUnmounted = true;
-  window.removeEventListener('keydown', onKeyDown);
+  if (typeof window !== 'undefined') {
+    window.removeEventListener('keydown', onKeyDown);
+  }
   if (announcementTimer) {
     clearTimeout(announcementTimer);
     announcementTimer = null;
@@ -575,14 +559,13 @@ onUnmounted(() => {
     <header
       class="h-16 px-2 md:px-6 flex items-center justify-between gap-2 bg-slate-900/80 backdrop-blur-md border-b border-white/10 shadow-sm select-none"
     >
-      <!-- Stânga: Back + Profil / Skeleton -->
       <div class="flex items-center gap-1 md:gap-3 flex-1 min-w-0">
         <button
           v-if="showBackButton"
           ref="backBtnRef"
           type="button"
           @click="emit('back')"
-          class="relative min-w-[44px] min-h-[44px] md:min-w-[40px] md:min-h-[40px] items-center justify-center rounded-xl text-slate-400 hover:text-white hover:bg-slate-800/60 active:scale-95 transition-all outline-none focus-visible:ring-2 focus-visible:ring-slate-400 shrink-0 cursor-pointer"
+          class="relative min-w-[44px] min-h-[44px] md:min-w-[40px] md:min-h-[40px] items-center justify-center rounded-xl text-slate-400 hover:text-white hover:bg-slate-800/60 active:scale-95 transition-all motion-reduce:transition-none motion-reduce:transform-none outline-none focus-visible:ring-2 focus-visible:ring-slate-400 shrink-0 cursor-pointer"
           :class="backButtonVisibilityClass"
           :aria-label="backAriaLabel"
         >
@@ -596,7 +579,6 @@ onUnmounted(() => {
           </span>
         </button>
 
-        <!-- Skeleton State -->
         <div
           v-if="!showContent"
           class="flex items-center gap-3 flex-1 min-w-0 motion-safe:animate-pulse"
@@ -610,7 +592,6 @@ onUnmounted(() => {
           </div>
         </div>
 
-        <!-- Zona de Profil / Detalii conversație -->
         <button
           v-else
           ref="profileBtnRef"
@@ -618,7 +599,7 @@ onUnmounted(() => {
           @click="emit('openProfile')"
           :aria-expanded="Boolean(profilePanel?.isOpen)"
           :aria-controls="profilePanel?.controlsId || undefined"
-          class="flex items-center gap-3 text-left p-1.5 rounded-xl transition-colors outline-none focus-visible:ring-2 focus-visible:ring-slate-500 min-w-0 max-w-full cursor-pointer"
+          class="flex items-center gap-3 text-left p-1.5 rounded-xl transition-colors motion-reduce:transition-none outline-none focus-visible:ring-2 focus-visible:ring-slate-500 min-w-0 max-w-full cursor-pointer"
           :class="[
             profileButtonMarginClass,
             profilePanel?.isOpen
@@ -630,7 +611,7 @@ onUnmounted(() => {
           <slot name="avatar">
             <span class="relative block w-10 h-10 shrink-0">
               <span
-                class="w-full h-full rounded-full overflow-hidden border-[1.5px] shadow-md flex items-center justify-center transition-colors duration-200"
+                class="w-full h-full rounded-full overflow-hidden border-[1.5px] shadow-md flex items-center justify-center transition-colors duration-200 motion-reduce:transition-none"
                 :class="avatarSurfaceClass"
               >
                 <span
@@ -640,17 +621,17 @@ onUnmounted(() => {
                 />
 
                 <img
-                  v-if="showImage"
-                  :key="avatarUrl ?? ''"
+                  v-if="showImage && avatarUrl"
+                  :key="avatarUrl"
                   ref="imgRef"
-                  :src="avatarUrl ?? ''"
+                  :src="avatarUrl"
                   referrerpolicy="no-referrer"
                   @load="onImageLoad"
                   @error="onImageError"
                   alt=""
                   decoding="async"
                   draggable="false"
-                  class="w-full h-full object-cover transition-opacity duration-200"
+                  class="w-full h-full object-cover transition-opacity duration-200 motion-reduce:transition-none"
                   :class="imageState === 'loaded' ? 'opacity-100' : 'opacity-0'"
                 />
 
@@ -667,7 +648,7 @@ onUnmounted(() => {
 
               <span
                 v-if="showPresenceDot"
-                class="absolute -bottom-0.5 -right-0.5 w-3 h-3 rounded-full border-2 border-slate-900 transition-colors duration-300"
+                class="absolute -bottom-0.5 -right-0.5 w-3 h-3 rounded-full border-2 border-slate-900 transition-colors duration-300 motion-reduce:transition-none"
                 :class="presenceDotClass"
                 aria-hidden="true"
               />
@@ -697,7 +678,7 @@ onUnmounted(() => {
 
             <span
               v-if="hasStatusRow"
-              class="text-[11px] font-medium truncate flex items-center gap-1 transition-colors duration-300"
+              class="text-[11px] font-medium truncate flex items-center gap-1 transition-colors duration-300 motion-reduce:transition-none"
               :class="statusTextClass"
             >
               <Loader2
@@ -733,9 +714,7 @@ onUnmounted(() => {
         </span>
       </div>
 
-      <!-- Dreapta: Acțiuni -->
       <div v-if="showContent" class="flex items-center gap-0.5 md:gap-1.5 shrink-0">
-        <!-- Search (sub sm expus în meniul MoreOptions al părintelui) -->
         <AppTooltip
           v-if="showSearch"
           class="hidden sm:block"
@@ -749,7 +728,7 @@ onUnmounted(() => {
             @click="emit('search')"
             :aria-expanded="Boolean(searchPanel?.isOpen)"
             :aria-controls="searchPanel?.controlsId || undefined"
-            class="flex min-w-[44px] min-h-[44px] md:min-w-[40px] md:min-h-[40px] rounded-xl active:scale-95 transition-all outline-none focus-visible:ring-2 focus-visible:ring-slate-500 justify-center items-center cursor-pointer"
+            class="flex min-w-[44px] min-h-[44px] md:min-w-[40px] md:min-h-[40px] rounded-xl active:scale-95 transition-all motion-reduce:transition-none motion-reduce:transform-none outline-none focus-visible:ring-2 focus-visible:ring-slate-500 justify-center items-center cursor-pointer"
             :class="
               searchPanel?.isOpen
                 ? 'bg-slate-800 text-white'
@@ -763,13 +742,12 @@ onUnmounted(() => {
           </button>
         </AppTooltip>
 
-        <!-- Voice Call -->
         <AppTooltip v-if="showVoiceCall" :text="voiceTooltipText" align="right">
           <button
             type="button"
             :aria-disabled="isVoiceDisabled ? 'true' : undefined"
             @click="onVoiceCallClick"
-            class="relative min-w-[44px] min-h-[44px] md:min-w-[40px] md:min-h-[40px] rounded-xl transition-all outline-none focus-visible:ring-2 focus-visible:ring-slate-500 flex justify-center items-center"
+            class="relative min-w-[44px] min-h-[44px] md:min-w-[40px] md:min-h-[40px] rounded-xl transition-all motion-reduce:transition-none motion-reduce:transform-none outline-none focus-visible:ring-2 focus-visible:ring-slate-500 flex justify-center items-center"
             :class="[
               isActiveVoiceHere && currentCallDuration ? 'px-2.5 gap-1.5' : '',
               isVoiceDisabled
@@ -800,13 +778,12 @@ onUnmounted(() => {
           </button>
         </AppTooltip>
 
-        <!-- Video Call -->
         <AppTooltip v-if="showVideoCall" :text="videoTooltipText" align="right">
           <button
             type="button"
             :aria-disabled="isVideoDisabled ? 'true' : undefined"
             @click="onVideoCallClick"
-            class="relative min-w-[44px] min-h-[44px] md:min-w-[40px] md:min-h-[40px] rounded-xl transition-all outline-none focus-visible:ring-2 focus-visible:ring-slate-500 flex justify-center items-center"
+            class="relative min-w-[44px] min-h-[44px] md:min-w-[40px] md:min-h-[40px] rounded-xl transition-all motion-reduce:transition-none motion-reduce:transform-none outline-none focus-visible:ring-2 focus-visible:ring-slate-500 flex justify-center items-center"
             :class="[
               isActiveVideoHere && currentCallDuration ? 'px-2.5 gap-1.5' : '',
               isVideoDisabled
@@ -845,7 +822,6 @@ onUnmounted(() => {
           aria-hidden="true"
         />
 
-        <!-- More Options -->
         <AppTooltip :text="t.moreOptions" align="right" :disabled="Boolean(optionsPanel?.isOpen)">
           <button
             ref="optionsBtnRef"
@@ -854,7 +830,7 @@ onUnmounted(() => {
             aria-haspopup="menu"
             :aria-expanded="Boolean(optionsPanel?.isOpen)"
             :aria-controls="optionsPanel?.controlsId || undefined"
-            class="min-w-[44px] min-h-[44px] md:min-w-[40px] md:min-h-[40px] rounded-xl active:scale-95 transition-all outline-none focus-visible:ring-2 focus-visible:ring-slate-500 flex justify-center items-center cursor-pointer"
+            class="min-w-[44px] min-h-[44px] md:min-w-[40px] md:min-h-[40px] rounded-xl active:scale-95 transition-all motion-reduce:transition-none motion-reduce:transform-none outline-none focus-visible:ring-2 focus-visible:ring-slate-500 flex justify-center items-center cursor-pointer"
             :class="
               optionsPanel?.isOpen
                 ? 'bg-slate-800 text-white'
@@ -868,7 +844,6 @@ onUnmounted(() => {
       </div>
     </header>
 
-    <!-- Slot opțional pentru Pinned Message / Offline Banner în același sticky -->
     <slot name="sub-header" />
   </div>
 </template>

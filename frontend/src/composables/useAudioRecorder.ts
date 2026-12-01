@@ -1,5 +1,12 @@
-// src/composables/useAudioRecorder.ts
-import { ref, readonly, onMounted, onUnmounted } from 'vue';
+import {
+  ref,
+  readonly,
+  onMounted,
+  onUnmounted,
+  getCurrentInstance,
+  getCurrentScope,
+  onScopeDispose,
+} from 'vue';
 
 export type AudioRecorderErrorCode =
   | 'unsupported'
@@ -16,6 +23,7 @@ export class AudioRecorderError extends Error {
 
   constructor(code: AudioRecorderErrorCode, message: string, originalError?: unknown) {
     super(message);
+    Object.setPrototypeOf(this, new.target.prototype);
     this.name = 'AudioRecorderError';
     this.code = code;
     this.originalError = originalError;
@@ -23,17 +31,11 @@ export class AudioRecorderError extends Error {
 }
 
 export interface AudioRecorderOptions {
-  /** Durata maximă a unei înregistrări în secunde (implicit 5 minute; 0 = nelimitat). */
   maxDurationSeconds?: number;
-  /** Pragul minim în milisecunde pentru a trimite mesajul (implicit 300ms). */
   minDurationMs?: number;
-  /** Numărul de bare pentru vizualizarea live din ChatInput (implicit 24). */
   barCount?: number;
-  /** Numărul de bare pentru waveform-ul exportat în MessageBubble (implicit 32). */
   waveformBars?: number;
-  /** Bitrate țintă în bps pentru voce (implicit 64 kbps). */
   audioBitsPerSecond?: number;
-  /** Callback opțional pentru erori asincrone (ex. recorder.onerror, prea scurt). */
   onError?: (error: AudioRecorderError) => void;
 }
 
@@ -41,7 +43,6 @@ type WindowWithWebkitAudio = Window & {
   webkitAudioContext?: typeof AudioContext;
 };
 
-// Compatibil cu TS < 5.7 (Uint8Array) și TS 5.7+ (Uint8Array<ArrayBuffer>)
 type AnalyserDataArray = Parameters<AnalyserNode['getByteTimeDomainData']>[0];
 
 const PREFERRED_MIME_TYPES = [
@@ -54,9 +55,21 @@ const PREFERRED_MIME_TYPES = [
 
 const SAMPLE_INTERVAL_MS = 50;
 const TIMER_INTERVAL_MS = 200;
+const STOP_FALLBACK_TIMEOUT_MS = 1200;
+const MAX_RECORDED_LEVEL_SAMPLES = 12_000;
 const MIN_BAR_PX = 4;
 const MAX_BAR_PX = 36;
 const FALLBACK_WAVEFORM_LEVEL = 12;
+
+const sanitizeNonNegativeNumber = (value: number | undefined, fallback: number): number => {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
+  return Math.max(0, value);
+};
+
+const sanitizePositiveInt = (value: number | undefined, fallback: number): number => {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
+  return Math.max(1, Math.floor(value));
+};
 
 const checkRecorderSupport = (): boolean => {
   if (typeof window === 'undefined' || typeof navigator === 'undefined') return false;
@@ -76,6 +89,21 @@ const getSupportedMimeType = (): string | undefined => {
     return undefined;
   }
   return PREFERRED_MIME_TYPES.find((type) => MediaRecorder.isTypeSupported(type));
+};
+
+const resolveBlobMimeType = (
+  recorderMimeType: string | undefined,
+  preferredMimeType: string | undefined,
+  chunks: readonly BlobPart[]
+): string => {
+  if (recorderMimeType?.trim()) return recorderMimeType.trim();
+  if (preferredMimeType?.trim()) return preferredMimeType.trim();
+  for (const chunk of chunks) {
+    if (chunk instanceof Blob && chunk.type.trim()) {
+      return chunk.type.trim();
+    }
+  }
+  return 'audio/webm';
 };
 
 const classifyStartError = (err: unknown): AudioRecorderError => {
@@ -125,7 +153,6 @@ const acquireAudioStream = async (): Promise<MediaStream> => {
       },
     });
   } catch (err) {
-    // Fallback pentru dispozitive/drivere care resping constrângeri explicite (ex. channelCount: 1)
     if (err instanceof DOMException && err.name === 'OverconstrainedError') {
       return navigator.mediaDevices.getUserMedia({ audio: true });
     }
@@ -154,17 +181,23 @@ const createMediaRecorder = (
     try {
       return new MediaRecorder(stream, opts);
     } catch {
-      // Încercăm următoarea configurație mai permisivă
+      // Fallback to next configuration
     }
   }
 
   return new MediaRecorder(stream);
 };
 
-/**
- * Transformă seria de niveluri RMS (0–100) capturate în timpul înregistrării într-un array
- * compact (ex. 32 bare) cu valori normalizate în intervalul 8–100 pentru UI.
- */
+const downsampleLevelsInPlace = (levels: number[]): number[] => {
+  const compacted: number[] = [];
+  for (let i = 0; i < levels.length; i += 2) {
+    const a = levels[i] ?? 0;
+    const b = levels[i + 1] ?? a;
+    compacted.push(Math.round((a + b) / 2));
+  }
+  return compacted;
+};
+
 const buildExportWaveform = (samples: number[], targetBars: number): number[] => {
   if (targetBars <= 0) return [];
   if (samples.length === 0) return Array(targetBars).fill(FALLBACK_WAVEFORM_LEVEL);
@@ -189,11 +222,9 @@ const buildExportWaveform = (samples: number[], targetBars: number): number[] =>
       }
 
       const avg = count > 0 ? sum / count : 0;
-      // Combinație avg + peak pentru un profil dinamic al vocii (stil WhatsApp/Telegram)
       buckets.push(avg * 0.55 + peak * 0.45);
     }
   } else {
-    // Interpolare liniară pentru mesaje foarte scurte (< 1.6s)
     const maxIdx = samples.length - 1;
     for (let i = 0; i < targetBars; i++) {
       const pos = targetBars === 1 ? 0 : (i / (targetBars - 1)) * maxIdx;
@@ -206,7 +237,6 @@ const buildExportWaveform = (samples: number[], targetBars: number): number[] =>
     }
   }
 
-  // Prag minim de referință (25) ca liniștea să nu fie amplificată artificial la 100%
   let referencePeak = 25;
   for (let i = 0; i < buckets.length; i++) {
     const val = buckets[i] ?? 0;
@@ -222,11 +252,11 @@ export function useAudioRecorder(
   onStopCallback: (blob: Blob, duration: number, waveform: number[]) => void,
   options: AudioRecorderOptions = {}
 ) {
-  const maxDurationSeconds = Math.max(0, options.maxDurationSeconds ?? 300);
-  const minDurationMs = Math.max(0, options.minDurationMs ?? 300);
-  const barCount = Math.max(1, Math.floor(options.barCount ?? 24));
-  const waveformBars = Math.max(1, Math.floor(options.waveformBars ?? 32));
-  const audioBitsPerSecond = Math.max(0, options.audioBitsPerSecond ?? 64000);
+  const maxDurationSeconds = sanitizeNonNegativeNumber(options.maxDurationSeconds, 300);
+  const minDurationMs = sanitizeNonNegativeNumber(options.minDurationMs, 300);
+  const barCount = sanitizePositiveInt(options.barCount, 24);
+  const waveformBars = sanitizePositiveInt(options.waveformBars, 32);
+  const audioBitsPerSecond = sanitizeNonNegativeNumber(options.audioBitsPerSecond, 64000);
 
   const isSupported = ref(checkRecorderSupport());
   const isRecording = ref(false);
@@ -241,18 +271,17 @@ export function useAudioRecorder(
   let audioChunks: BlobPart[] = [];
   let recordedLevels: number[] = [];
 
-  // Ceas monotonic (imun la ajustări NTP / DST) cu suport Pause/Resume
   let accumulatedMs = 0;
   let segmentStartedAt = 0;
 
   let timerInterval: ReturnType<typeof setInterval> | null = null;
   let sampleInterval: ReturnType<typeof setInterval> | null = null;
+  let stopFallbackTimer: ReturnType<typeof setTimeout> | null = null;
 
   let isStarting = false;
   let isStopping = false;
   let isUnmounted = false;
 
-  // Web Audio API
   let audioCtx: AudioContext | null = null;
   let sourceNode: MediaStreamAudioSourceNode | null = null;
   let analyser: AnalyserNode | null = null;
@@ -264,11 +293,35 @@ export function useAudioRecorder(
     return accumulatedMs + Math.max(0, performance.now() - segmentStartedAt);
   };
 
+  const syncRecordTimeDisplay = (elapsedMs: number) => {
+    const elapsedSec = Math.floor(elapsedMs / 1000);
+    recordTime.value =
+      maxDurationSeconds > 0 ? Math.min(maxDurationSeconds, elapsedSec) : elapsedSec;
+  };
+
   const freezeElapsedClock = () => {
     if (!isPaused.value && segmentStartedAt > 0) {
       accumulatedMs += Math.max(0, performance.now() - segmentStartedAt);
       segmentStartedAt = 0;
     }
+    syncRecordTimeDisplay(accumulatedMs);
+  };
+
+  const clearStopFallbackTimer = () => {
+    if (stopFallbackTimer !== null) {
+      clearTimeout(stopFallbackTimer);
+      stopFallbackTimer = null;
+    }
+  };
+
+  const scheduleStopFallback = () => {
+    clearStopFallbackTimer();
+    stopFallbackTimer = setTimeout(() => {
+      stopFallbackTimer = null;
+      if (isStopping && !isUnmounted) {
+        cleanup();
+      }
+    }, STOP_FALLBACK_TIMEOUT_MS);
   };
 
   const stopIntervals = () => {
@@ -287,9 +340,7 @@ export function useAudioRecorder(
 
     timerInterval = setInterval(() => {
       const elapsedMs = getElapsedMs();
-      const elapsedSec = Math.floor(elapsedMs / 1000);
-      recordTime.value =
-        maxDurationSeconds > 0 ? Math.min(maxDurationSeconds, elapsedSec) : elapsedSec;
+      syncRecordTimeDisplay(elapsedMs);
 
       if (maxDurationSeconds > 0 && elapsedMs >= maxDurationSeconds * 1000) {
         stop();
@@ -309,11 +360,13 @@ export function useAudioRecorder(
         }
 
         const rms = Math.sqrt(sumSquares / timeDomainData.length);
-        // Compresie perceptivă: vorbirea normală (RMS ~0.04–0.25) devine clară și dinamică
         const normalized = Math.min(1, Math.pow(rms * 3.2, 0.7));
         recordedLevels.push(Math.round(normalized * 100));
 
-        // Fereastră glisantă (scrolling waveform) în intervalul 4px–36px
+        if (recordedLevels.length >= MAX_RECORDED_LEVEL_SAMPLES) {
+          recordedLevels = downsampleLevelsInPlace(recordedLevels);
+        }
+
         const barHeight = Math.round(MIN_BAR_PX + normalized * (MAX_BAR_PX - MIN_BAR_PX));
         const nextBars = audioFrequencies.value.slice(1);
         nextBars.push(barHeight);
@@ -324,6 +377,7 @@ export function useAudioRecorder(
 
   const cleanup = () => {
     stopIntervals();
+    clearStopFallbackTimer();
 
     isRecording.value = false;
     isPaused.value = false;
@@ -341,7 +395,7 @@ export function useAudioRecorder(
       try {
         sourceNode.disconnect();
       } catch {
-        // Ignoră
+        // Ignore
       }
       sourceNode = null;
     }
@@ -350,7 +404,7 @@ export function useAudioRecorder(
       try {
         analyser.disconnect();
       } catch {
-        // Ignoră
+        // Ignore
       }
       analyser = null;
     }
@@ -393,19 +447,18 @@ export function useAudioRecorder(
   };
 
   const stop = () => {
-    // Dacă utilizatorul oprește cât timp getUserMedia() încă așteaptă permisiunea
     if (isStarting) {
       isCancelling.value = true;
       return;
     }
 
-    // Protecție critică la dublu-click: nu distrugem chunk-urile cât timp onstop e în curs
     if (isStopping) return;
 
     if (mediaRecorder && mediaRecorder.state !== 'inactive') {
       isStopping = true;
       stopIntervals();
       freezeElapsedClock();
+      scheduleStopFallback();
       try {
         mediaRecorder.stop();
       } catch {
@@ -423,6 +476,7 @@ export function useAudioRecorder(
     if (mediaRecorder && mediaRecorder.state !== 'inactive') {
       isStopping = true;
       stopIntervals();
+      scheduleStopFallback();
       try {
         mediaRecorder.stop();
       } catch {
@@ -511,7 +565,6 @@ export function useAudioRecorder(
     isStarting = true;
     isCancelling.value = false;
 
-    // Creăm AudioContext sincron în handler-ul de click (înainte de await) pt. Safari/iOS
     const AudioContextCtor =
       typeof window !== 'undefined'
         ? window.AudioContext || (window as WindowWithWebkitAudio).webkitAudioContext
@@ -531,7 +584,6 @@ export function useAudioRecorder(
     try {
       const stream = await acquireAudioStream();
 
-      // Protecție la race condition: cancel/stop/unmount apelat în timp ce așteptam permisiunea
       if (isUnmounted || isCancelling.value) {
         stream.getTracks().forEach((track) => track.stop());
         cleanup();
@@ -540,17 +592,16 @@ export function useAudioRecorder(
 
       streamRef = stream;
 
-      // Oprire sigură dacă microfonul (USB/Bluetooth) este deconectat în timpul înregistrării
       stream.getAudioTracks().forEach((track) => {
         track.onended = () => {
           if (!isRecording.value || isStopping) return;
           if (mediaRecorder && mediaRecorder.state !== 'inactive') {
             stop();
           } else {
-            // Browserul a oprit deja MediaRecorder; lăsăm onstop din coadă să emită blob-ul
             isStopping = true;
             stopIntervals();
             freezeElapsedClock();
+            scheduleStopFallback();
           }
         };
       });
@@ -562,7 +613,6 @@ export function useAudioRecorder(
       audioChunks = [];
       recordedLevels = [];
 
-      // Conectare Web Audio API izolată — o eroare de vizualizator nu blochează înregistrarea
       if (audioCtx) {
         try {
           if (audioCtx.state === 'suspended') {
@@ -579,7 +629,7 @@ export function useAudioRecorder(
             try {
               sourceNode.disconnect();
             } catch {
-              // Ignoră
+              // Ignore
             }
             sourceNode = null;
           }
@@ -614,9 +664,8 @@ export function useAudioRecorder(
         const cancelled = isUnmounted || isCancelling.value;
         const chunksSnapshot = audioChunks.slice();
         const levelsSnapshot = recordedLevels.slice();
-        const finalType = recorder.mimeType || mimeType || 'audio/webm';
+        const finalType = resolveBlobMimeType(recorder.mimeType, mimeType, chunksSnapshot);
 
-        // Eliberăm microfonul și starea imediat înainte de callback-urile externe
         cleanup();
 
         if (cancelled) return;
@@ -663,11 +712,7 @@ export function useAudioRecorder(
     }
   };
 
-  onMounted(() => {
-    isSupported.value = checkRecorderSupport();
-  });
-
-  onUnmounted(() => {
+  const dispose = () => {
     isUnmounted = true;
     isCancelling.value = true;
     if (mediaRecorder && mediaRecorder.state !== 'inactive') {
@@ -677,11 +722,20 @@ export function useAudioRecorder(
       try {
         mediaRecorder.stop();
       } catch {
-        // Ignoră dacă recorder-ul a fost deja invalidat
+        // Ignore
       }
     }
     cleanup();
-  });
+  };
+
+  if (getCurrentInstance()) {
+    onMounted(() => {
+      isSupported.value = checkRecorderSupport();
+    });
+    onUnmounted(dispose);
+  } else if (getCurrentScope()) {
+    onScopeDispose(dispose);
+  }
 
   return {
     start,
@@ -691,6 +745,7 @@ export function useAudioRecorder(
     resume,
     lock,
     clearError,
+    dispose,
     isSupported: readonly(isSupported),
     isRecording: readonly(isRecording),
     isPaused: readonly(isPaused),

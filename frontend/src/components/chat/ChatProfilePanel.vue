@@ -1,6 +1,5 @@
-<!-- src/components/chat/ChatProfilePanel.vue -->
 <script setup lang="ts">
-import { ref, computed, watch, nextTick, onMounted, onUnmounted } from 'vue';
+import { ref, computed, watch, nextTick, onMounted, onUnmounted, useId } from 'vue';
 import {
   X,
   Phone,
@@ -43,7 +42,15 @@ import MediaLightbox, {
   type MediaLightboxLabels,
 } from './MediaLightbox.vue';
 import { getAvatarInitials, getAvatarTone } from '../../utils/avatar';
+import {
+  acquireScrollLock,
+  copyTextToClipboard,
+  releaseScrollLock,
+} from '../../utils/dom';
 import { getLensTheme } from '../../utils/lensTheme';
+import { getPresenceDotClass, normalizePresenceStatus } from '../../utils/presence';
+import { collapseWhitespace, foldText } from '../../utils/text';
+import { sanitizeSafeUrl, trimTrailingUrlPunctuation } from '../../utils/url';
 import type { ChatLens } from './ChatListView.vue';
 import type {
   ActiveCallState,
@@ -74,10 +81,8 @@ export interface ChatProfileDetails {
   tags?: string[];
   links?: ProfileLink[];
   mutualGroups?: string[];
-  /** Specific pentru DATE sau highlight contextual */
   promptQuestion?: string;
   promptAnswer?: string;
-  /** Specific pentru grupuri */
   description?: string;
   createdAt?: string;
   adminIds?: string[];
@@ -289,7 +294,6 @@ const DEFAULT_LABELS: ChatProfilePanelLabels = {
 export interface ChatProfilePanelProps {
   open: boolean;
   activeLens: ChatLens;
-  /** ID unic al conversației (evită resetarea panelului la update-uri de nume/avatar din WebSocket) */
   conversationId?: string | number | null;
   panelId?: string;
   isGroup?: boolean;
@@ -297,7 +301,6 @@ export interface ChatProfilePanelProps {
   group?: GroupHeaderSubject | null;
   profile?: ChatProfileDetails | null;
   messages?: ChatMessage[];
-  /** Override-uri opționale venite direct din backend pentru conversații paginate */
   mediaItems?: MediaLightboxItem[];
   fileItems?: SharedFileItem[];
   linkItems?: SharedLinkItem[];
@@ -306,7 +309,6 @@ export interface ChatProfilePanelProps {
   hasMoreLinks?: boolean;
   isLoadingMore?: boolean;
   canJumpToMessage?: boolean;
-  /** Lista de contacte disponibile pentru picker-ul inline de "Add member" */
   availableContacts?: ChatContact[];
   currentUserId?: string;
   currentUserName?: string;
@@ -324,7 +326,6 @@ export interface ChatProfilePanelProps {
 }
 
 const CONFIRM_RESET_MS = 4000;
-let panelInstanceSeq = 0;
 
 const props = withDefaults(defineProps<ChatProfilePanelProps>(), {
   conversationId: null,
@@ -376,9 +377,9 @@ const emit = defineEmits<{
   'load-more': [tab: PaginatedPanelTab];
 }>();
 
-const instanceId = ++panelInstanceSeq;
-const getTabId = (tab: ProfilePanelTab) => `profile-tab-${instanceId}-${tab}`;
-const getTabPanelId = (tab: ProfilePanelTab) => `profile-tabpanel-${instanceId}-${tab}`;
+const generatedId = useId();
+const getTabId = (tab: ProfilePanelTab) => `profile-tab-${generatedId}-${tab}`;
+const getTabPanelId = (tab: ProfilePanelTab) => `profile-tabpanel-${generatedId}-${tab}`;
 
 const t = computed<ChatProfilePanelLabels>(() => ({
   ...DEFAULT_LABELS,
@@ -391,101 +392,17 @@ const t = computed<ChatProfilePanelLabels>(() => ({
 
 const lensTheme = computed(() => getLensTheme(props.activeLens));
 
-// ==========================================
-// 1. HELPERE SECURITATE URL, TEXT & SCROLL LOCK
-// ==========================================
-const normalizeUrl = (url?: string | null): string | null => {
-  const trimmed = url?.trim();
-  return trimmed ? trimmed : null;
-};
+const getSafeAvatarUrl = (url?: string | null): string | null =>
+  sanitizeSafeUrl(url, { allowBlob: true, allowRelative: true });
 
-const sanitizeSafeUrl = (
-  raw: string | null | undefined,
-  options: { allowMailto?: boolean; allowBlob?: boolean; allowRelative?: boolean } = {}
-): string | null => {
-  const trimmed = raw?.trim();
-  if (!trimmed || /[\u0000-\u001F\u007F]/.test(trimmed)) return null;
-
-  if (options.allowRelative && trimmed.startsWith('/') && !trimmed.startsWith('//')) {
-    return trimmed;
-  }
-
-  try {
-    const parsed = new URL(trimmed);
-    const protocol = parsed.protocol.toLowerCase();
-    if (protocol === 'https:' || protocol === 'http:') return parsed.href;
-    if (options.allowMailto && protocol === 'mailto:') return parsed.href;
-    if (options.allowBlob && protocol === 'blob:') return trimmed;
-    return null;
-  } catch {
-    return null;
-  }
-};
-
-const trimTrailingUrlPunctuation = (rawUrl: string): string => {
-  let url = rawUrl;
-  while (url.length > 0) {
-    const last = url[url.length - 1];
-    if (!last) break;
-    if (/[.,;:!?"'`<>]/.test(last)) {
-      url = url.slice(0, -1);
-      continue;
-    }
-    if (last === ')' || last === ']' || last === '}') {
-      const openChar = last === ')' ? '(' : last === ']' ? '[' : '{';
-      const opens = url.split(openChar).length - 1;
-      const closes = url.split(last).length - 1;
-      if (closes > opens) {
-        url = url.slice(0, -1);
-        continue;
-      }
-    }
-    break;
-  }
-  return url;
-};
-
-const collapseWhitespace = (value: string): string => value.replace(/\s+/g, ' ').trim();
-
-const foldText = (value: string): string =>
-  value
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .toLowerCase();
-
-const acquireScrollLock = () => {
-  if (typeof document === 'undefined') return;
-  const body = document.body;
-  const count = Number(body.dataset.scrollLockCount ?? '0');
-  if (count === 0) {
-    body.dataset.scrollLockPrevOverflow = body.style.overflow;
-    body.style.overflow = 'hidden';
-  }
-  body.dataset.scrollLockCount = String(count + 1);
-};
-
-const releaseScrollLock = () => {
-  if (typeof document === 'undefined') return;
-  const body = document.body;
-  const count = Math.max(0, Number(body.dataset.scrollLockCount ?? '0') - 1);
-  if (count === 0) {
-    body.style.overflow = body.dataset.scrollLockPrevOverflow ?? '';
-    delete body.dataset.scrollLockCount;
-    delete body.dataset.scrollLockPrevOverflow;
-  } else {
-    body.dataset.scrollLockCount = String(count);
-  }
-};
-
-// ==========================================
-// 2. OVERLAY DRAWER (< xl) vs SIDEBAR (>= xl)
-// ==========================================
 const panelAsideRef = ref<HTMLElement | null>(null);
 const closePanelBtnRef = ref<HTMLButtonElement | null>(null);
+const heroAvatarImgRef = ref<HTMLImageElement | null>(null);
 const isOverlayViewport = ref(false);
 let overlayMediaQuery: MediaQueryList | null = null;
 let hasDrawerScrollLock = false;
 let previouslyFocusedBeforeDrawer: HTMLElement | null = null;
+let isUnmounted = false;
 
 const updateOverlayViewport = (event: MediaQueryListEvent) => {
   isOverlayViewport.value = event.matches;
@@ -502,9 +419,6 @@ const syncDrawerScrollLock = () => {
   }
 };
 
-// ==========================================
-// 3. IDENTITATE, TAB-URI & STĂRI LOCALE
-// ==========================================
 const activeTab = ref<ProfilePanelTab>(props.initialTab);
 const tabButtonRefs = new Map<ProfilePanelTab, HTMLButtonElement>();
 const memberSearchQuery = ref('');
@@ -520,7 +434,6 @@ const copiedHandle = ref(false);
 const liveAnnouncement = ref('');
 let copyTimer: ReturnType<typeof setTimeout> | null = null;
 
-// Confirmări în 2 pași cu auto-reset după 4s
 const confirmClear = ref(false);
 const confirmLeave = ref(false);
 const confirmRemoveMemberId = ref<string | null>(null);
@@ -530,7 +443,6 @@ const hasActiveConfirmation = computed(
   () => confirmClear.value || confirmLeave.value || confirmRemoveMemberId.value !== null
 );
 
-// Index Lightbox delegat către MediaLightbox.vue
 const lightboxIndex = ref<number | null>(null);
 
 const setTabButtonRef = (tab: ProfilePanelTab, el: unknown) => {
@@ -572,48 +484,43 @@ const displayName = computed(() =>
 
 const displayAvatar = computed(() =>
   props.isGroup
-    ? normalizeUrl(props.group?.avatarUrl)
-    : normalizeUrl(props.user?.avatar)
+    ? getSafeAvatarUrl(props.group?.avatarUrl)
+    : getSafeAvatarUrl(props.user?.avatar)
 );
 
-// Afișăm handle-ul doar dacă există real în profil (nu fabricăm handle-uri false)
+const syncCachedHeroAvatar = async () => {
+  const expectedUrl = displayAvatar.value;
+  if (!expectedUrl || avatarFailed.value || !props.open) return;
+
+  await nextTick();
+  if (isUnmounted || !props.open || displayAvatar.value !== expectedUrl) return;
+
+  const img = heroAvatarImgRef.value;
+  if (img && img.complete && img.naturalWidth === 0) {
+    avatarFailed.value = true;
+  }
+};
+
 const resolvedUsername = computed(() => {
   if (props.isGroup) return '';
-  return props.profile?.username?.trim().replace(/^@/, '') ?? '';
+  return props.profile?.username?.trim().replace(/^@+/, '') ?? '';
 });
 
 const resolvedCurrentUserName = computed(
   () => props.currentUserName.trim() || t.value.you
 );
-const resolvedCurrentUserAvatar = computed(() => normalizeUrl(props.currentUserAvatarUrl));
+const resolvedCurrentUserAvatar = computed(() =>
+  getSafeAvatarUrl(props.currentUserAvatarUrl)
+);
 
-const normalizedUserPresence = computed<PresenceStatus | null>(() => {
-  const raw = props.user?.status?.trim().toLowerCase();
-  if (!raw) return null;
-  if (raw === 'online') return 'online';
-  if (raw === 'away' || raw === 'idle') return 'away';
-  if (raw === 'busy') return 'busy';
-  if (raw === 'dnd' || raw.includes('disturb')) return 'dnd';
-  if (raw === 'offline') return 'offline';
-  return null;
-});
+const normalizedUserPresence = computed<PresenceStatus | null>(() =>
+  normalizePresenceStatus(props.user?.status)
+);
 
-const statusDotClass = computed(() => {
-  if (!isConnected.value) return 'bg-slate-500';
-  switch (normalizedUserPresence.value) {
-    case 'online':
-      return 'bg-emerald-500';
-    case 'away':
-      return 'bg-amber-400';
-    case 'busy':
-    case 'dnd':
-      return 'bg-rose-500';
-    default:
-      return 'bg-slate-500';
-  }
-});
+const statusDotClass = computed(() =>
+  getPresenceDotClass(normalizedUserPresence.value, isConnected.value)
+);
 
-// Deduplicare membri + excludere currentUserId (evită duplicarea rândului "You")
 const otherGroupMembers = computed<GroupAvatarMember[]>(() => {
   const list = props.group?.members ?? [];
   const currentId = String(props.currentUserId);
@@ -629,7 +536,6 @@ const otherGroupMembers = computed<GroupAvatarMember[]>(() => {
   return result;
 });
 
-// Distinge explicit între număr de membri necunoscut (null) vs cunoscut
 const safeGroupMembersCount = computed<number | null>(() => {
   if (!props.group) return null;
   if (typeof props.group.membersCount === 'number' && Number.isFinite(props.group.membersCount)) {
@@ -664,7 +570,6 @@ const subtitleText = computed(() => {
   return props.user?.status?.trim() || t.value.presence.offline;
 });
 
-// Cheie stabilă de conversație (preferă conversationId, cu fallback sigur pentru DM-uri)
 const conversationKey = computed(() => {
   if (props.conversationId !== null && props.conversationId !== undefined) {
     return `${props.isGroup ? 'g' : 'd'}:${String(props.conversationId)}`;
@@ -692,6 +597,7 @@ const resetTransientStates = () => {
 
 watch(displayAvatar, () => {
   avatarFailed.value = false;
+  syncCachedHeroAvatar();
 });
 
 watch(
@@ -701,6 +607,7 @@ watch(
       avatarFailed.value = false;
       failedMemberAvatars.value = new Set();
       failedMediaIds.value = new Set();
+      syncCachedHeroAvatar();
     }
   }
 );
@@ -714,11 +621,11 @@ watch(
 
     if (!isOpen) {
       resetTransientStates();
-      if (wasOpen && isOverlayViewport.value && previouslyFocusedBeforeDrawer) {
-        const toRestore = previouslyFocusedBeforeDrawer;
-        previouslyFocusedBeforeDrawer = null;
+      const toRestore = previouslyFocusedBeforeDrawer;
+      previouslyFocusedBeforeDrawer = null;
+      if (wasOpen && isOverlayViewport.value && toRestore) {
         nextTick(() => {
-          if (typeof document !== 'undefined' && document.contains(toRestore)) {
+          if (!isUnmounted && typeof document !== 'undefined' && document.contains(toRestore)) {
             toRestore.focus();
           }
         });
@@ -734,16 +641,42 @@ watch(
       activeTab.value = nextTab;
     }
 
-    if (!wasOpen && isOverlayViewport.value && typeof document !== 'undefined') {
-      previouslyFocusedBeforeDrawer =
-        document.activeElement instanceof HTMLElement ? document.activeElement : null;
-      nextTick(() => closePanelBtnRef.value?.focus());
+    if (!wasOpen) {
+      syncCachedHeroAvatar();
+      if (isOverlayViewport.value && typeof document !== 'undefined') {
+        previouslyFocusedBeforeDrawer =
+          document.activeElement instanceof HTMLElement ? document.activeElement : null;
+        nextTick(() => {
+          if (!isUnmounted) closePanelBtnRef.value?.focus();
+        });
+      }
     }
   },
   { immediate: true }
 );
 
-watch(isOverlayViewport, syncDrawerScrollLock);
+watch(isOverlayViewport, (isOverlay) => {
+  syncDrawerScrollLock();
+  if (!props.open) {
+    previouslyFocusedBeforeDrawer = null;
+    return;
+  }
+
+  if (isOverlay && typeof document !== 'undefined') {
+    if (!previouslyFocusedBeforeDrawer && document.activeElement instanceof HTMLElement) {
+      if (!panelAsideRef.value?.contains(document.activeElement)) {
+        previouslyFocusedBeforeDrawer = document.activeElement;
+      }
+    }
+    nextTick(() => {
+      if (!isUnmounted && !panelAsideRef.value?.contains(document.activeElement)) {
+        closePanelBtnRef.value?.focus();
+      }
+    });
+  } else {
+    previouslyFocusedBeforeDrawer = null;
+  }
+});
 
 watch(activeTab, () => {
   resetConfirmations();
@@ -754,6 +687,7 @@ watch(activeTab, () => {
 watch(conversationKey, () => {
   resetTransientStates();
   avatarFailed.value = false;
+  syncCachedHeroAvatar();
   if (props.isGroup && activeTab.value === 'about') {
     activeTab.value = 'members';
   } else if (!props.isGroup && activeTab.value === 'members') {
@@ -761,9 +695,6 @@ watch(conversationKey, () => {
   }
 });
 
-// ==========================================
-// 4. LOGICĂ APELURI ALINIATĂ CU ChatHeader
-// ==========================================
 const isBlockedDM = computed(() => !props.isGroup && props.isBlocked);
 
 const voiceCapability = computed<CallCapability>(
@@ -871,9 +802,6 @@ const quickActionColsClass = computed(() => {
   return 'grid-cols-2';
 });
 
-// ==========================================
-// 5. PROFIL LINKS SANITIZATE + MEDIA / FILES / LINKS
-// ==========================================
 const safeProfileLinks = computed<ProfileLink[]>(() => {
   const list = props.profile?.links ?? [];
   const seen = new Set<string>();
@@ -1010,7 +938,7 @@ const sharedLinks = computed<SharedLinkItem[]>(() => {
       try {
         domain = new URL(cleanUrl).hostname.replace(/^www\./, '');
       } catch {
-        // Fallback pe URL-ul brut
+        domain = cleanUrl;
       }
 
       results.push({
@@ -1035,9 +963,6 @@ const markMediaFailed = (id: string | number) => {
   failedMediaIds.value = next;
 };
 
-// ==========================================
-// 6. MEMBRI GRUP, PERMISIUNI ADMIN & PICKER INLINE
-// ==========================================
 const pendingMemberSet = computed(() => new Set(props.pendingMemberIds.map((id) => String(id))));
 
 const isMemberPending = (memberId: string | number) =>
@@ -1083,7 +1008,6 @@ const filteredMembers = computed<GroupAvatarMember[]>(() => {
   });
 });
 
-// Filtrare strict după ID (două persoane cu același nume nu se blochează reciproc)
 const existingMemberIds = computed(() => {
   const ids = new Set<string>([String(props.currentUserId)]);
   for (const m of otherGroupMembers.value) {
@@ -1107,16 +1031,16 @@ const addableContacts = computed<ChatContact[]>(() => {
   });
 });
 
-const getMemberAvatarKey = (id: string | number, avatarUrl: string | null) =>
-  `${String(id)}:${avatarUrl ?? ''}`;
+const getMemberAvatarKey = (id: string | number, safeUrl: string | null) =>
+  `${String(id)}:${safeUrl ?? ''}`;
 
 const hasValidMemberAvatar = (id: string | number, rawUrl?: string | null): boolean => {
-  const url = normalizeUrl(rawUrl);
+  const url = getSafeAvatarUrl(rawUrl);
   return Boolean(url) && !failedMemberAvatars.value.has(getMemberAvatarKey(id, url));
 };
 
 const markMemberAvatarFailed = (id: string | number, rawUrl?: string | null) => {
-  const key = getMemberAvatarKey(id, normalizeUrl(rawUrl));
+  const key = getMemberAvatarKey(id, getSafeAvatarUrl(rawUrl));
   if (failedMemberAvatars.value.has(key)) return;
   const next = new Set(failedMemberAvatars.value);
   next.add(key);
@@ -1128,7 +1052,9 @@ const toggleAddMemberPicker = () => {
   isAddMemberOpen.value = !isAddMemberOpen.value;
   addMemberSearchQuery.value = '';
   if (isAddMemberOpen.value) {
-    nextTick(() => addMemberInputRef.value?.focus());
+    nextTick(() => {
+      if (!isUnmounted) addMemberInputRef.value?.focus();
+    });
   }
 };
 
@@ -1157,9 +1083,6 @@ const handleRemoveMemberClick = (memberId: string | number) => {
   emit('remove-member', idStr);
 };
 
-// ==========================================
-// 7. FORMATARE DATE, CLIPBOARD, ACȚIUNI & TASTATURĂ
-// ==========================================
 const shortDateFormatter = computed(() => {
   try {
     return new Intl.DateTimeFormat(props.locale || undefined, {
@@ -1177,23 +1100,24 @@ const formatShortDate = (dateInput: Date | string | number): string => {
 };
 
 const copyUsername = async () => {
-  if (!resolvedUsername.value || typeof navigator === 'undefined' || !navigator.clipboard) return;
-  try {
-    await navigator.clipboard.writeText(`@${resolvedUsername.value}`);
-    copiedHandle.value = true;
-    liveAnnouncement.value = '';
-    await nextTick();
-    liveAnnouncement.value = t.value.usernameCopied;
+  if (!resolvedUsername.value) return;
+  const ok = await copyTextToClipboard(`@${resolvedUsername.value}`);
+  if (!ok || isUnmounted) return;
 
-    if (copyTimer) clearTimeout(copyTimer);
-    copyTimer = setTimeout(() => {
+  copiedHandle.value = true;
+  liveAnnouncement.value = '';
+  await nextTick();
+  if (isUnmounted) return;
+  liveAnnouncement.value = t.value.usernameCopied;
+
+  if (copyTimer) clearTimeout(copyTimer);
+  copyTimer = setTimeout(() => {
+    if (!isUnmounted) {
       copiedHandle.value = false;
       liveAnnouncement.value = '';
-      copyTimer = null;
-    }, 1800);
-  } catch {
-    // Clipboard indisponibil
-  }
+    }
+    copyTimer = null;
+  }, 1800);
 };
 
 const handleBlockClick = () => {
@@ -1245,6 +1169,7 @@ const tabs = computed<Array<{ id: ProfilePanelTab; label: string; count?: number
 });
 
 const onTabKeyDown = (event: KeyboardEvent, index: number) => {
+  if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
   const list = tabs.value;
   if (list.length === 0) return;
 
@@ -1274,11 +1199,11 @@ const getDrawerFocusableElements = (): HTMLElement[] => {
 };
 
 const handleKeyDown = (event: KeyboardEvent) => {
-  if (!props.open || event.defaultPrevented) return;
-  // MediaLightbox își gestionează propriile taste când este deschis
+  if (!props.open || event.defaultPrevented || event.isComposing || event.key === 'Process') {
+    return;
+  }
   if (lightboxIndex.value !== null) return;
 
-  // Ignoră dacă există un alt modal/dialog deschis peste panou
   if (typeof document !== 'undefined') {
     const openModals = document.querySelectorAll('[aria-modal="true"], dialog[open]');
     for (const modal of openModals) {
@@ -1287,6 +1212,7 @@ const handleKeyDown = (event: KeyboardEvent) => {
   }
 
   if (event.key === 'Escape') {
+    if (event.repeat) return;
     event.preventDefault();
     if (hasActiveConfirmation.value) {
       resetConfirmations();
@@ -1299,7 +1225,6 @@ const handleKeyDown = (event: KeyboardEvent) => {
     return;
   }
 
-  // Focus trap în modul overlay drawer (< xl)
   if (event.key === 'Tab' && isOverlayViewport.value) {
     const focusables = getDrawerFocusableElements();
     if (focusables.length === 0) return;
@@ -1330,13 +1255,19 @@ onMounted(() => {
     if (props.open && isOverlayViewport.value) {
       previouslyFocusedBeforeDrawer =
         document.activeElement instanceof HTMLElement ? document.activeElement : null;
-      nextTick(() => closePanelBtnRef.value?.focus());
+      nextTick(() => {
+        if (!isUnmounted) closePanelBtnRef.value?.focus();
+      });
     }
   }
+  syncCachedHeroAvatar();
   document.addEventListener('keydown', handleKeyDown);
 });
 
 onUnmounted(() => {
+  isUnmounted = true;
+  previouslyFocusedBeforeDrawer = null;
+  tabButtonRefs.clear();
   overlayMediaQuery?.removeEventListener?.('change', updateOverlayViewport);
   document.removeEventListener('keydown', handleKeyDown);
   clearConfirmTimer();
@@ -1354,14 +1285,12 @@ onUnmounted(() => {
       v-if="open"
       class="absolute inset-0 z-40 flex justify-end xl:static xl:z-auto xl:inset-auto xl:h-full xl:shrink-0"
     >
-      <!-- Backdrop click-to-close pe ecrane < xl -->
       <div
         class="flex-1 bg-slate-950/60 backdrop-blur-[2px] xl:hidden"
         aria-hidden="true"
         @click="emit('close')"
       />
 
-      <!-- PANOU PRINCIPAL DE PROFIL / GRUP -->
       <aside
         :id="panelId"
         ref="panelAsideRef"
@@ -1370,7 +1299,6 @@ onUnmounted(() => {
         :aria-label="isGroup ? t.groupAsideAriaLabel : t.contactAsideAriaLabel"
         class="w-full sm:w-80 2xl:w-[348px] h-full bg-slate-900/95 xl:bg-slate-900/60 backdrop-blur-xl border-l border-white/10 flex flex-col min-h-0 overflow-hidden shadow-2xl xl:shadow-none"
       >
-        <!-- HEADER PANOU (relative z-20 pentru ca tooltip-ul Close să stea mereu deasupra hero bannerului) -->
         <header class="relative z-20 h-[68px] px-4 border-b border-white/10 flex items-center justify-between shrink-0">
           <h2 class="text-sm font-bold text-white tracking-wide">
             {{ isGroup ? t.groupInfoTitle : t.contactInfoTitle }}
@@ -1388,9 +1316,7 @@ onUnmounted(() => {
           </AppTooltip>
         </header>
 
-        <!-- CORP SCROLLABIL -->
         <div class="flex-1 min-h-0 overflow-y-auto scrollbar-hide flex flex-col">
-          <!-- HERO CARD -->
           <div class="relative px-5 pt-6 pb-5 border-b border-white/10 text-center">
             <div
               class="absolute inset-x-0 top-0 h-24 bg-gradient-to-b pointer-events-none"
@@ -1398,7 +1324,6 @@ onUnmounted(() => {
               aria-hidden="true"
             />
 
-            <!-- Avatar Mare -->
             <div class="relative inline-flex mb-3">
               <div
                 class="w-20 h-20 rounded-2xl overflow-hidden border-2 shadow-xl flex items-center justify-center text-xl font-bold"
@@ -1410,9 +1335,11 @@ onUnmounted(() => {
               >
                 <img
                   v-if="displayAvatar && !avatarFailed"
+                  ref="heroAvatarImgRef"
                   :key="displayAvatar"
                   :src="displayAvatar"
                   referrerpolicy="no-referrer"
+                  decoding="async"
                   @error="avatarFailed = true"
                   :alt="displayName"
                   draggable="false"
@@ -1423,13 +1350,12 @@ onUnmounted(() => {
 
               <span
                 v-if="!isGroup"
-                class="absolute -bottom-1 -right-1 w-4 h-4 rounded-full border-[3px] border-slate-900 transition-colors duration-300"
+                class="absolute -bottom-1 -right-1 w-4 h-4 rounded-full border-[3px] border-slate-900 transition-colors duration-300 motion-reduce:transition-none"
                 :class="statusDotClass"
                 aria-hidden="true"
               />
             </div>
 
-            <!-- Nume + Verified (strict pe profile.verified) -->
             <div class="flex items-center justify-center gap-1.5">
               <h3 class="text-base font-bold text-white truncate max-w-[230px]" :title="displayName">
                 {{ displayName }}
@@ -1441,7 +1367,6 @@ onUnmounted(() => {
               </AppTooltip>
             </div>
 
-            <!-- Handle click-to-copy (doar când există username real) -->
             <AppTooltip
               v-if="!isGroup && resolvedUsername"
               :text="copiedHandle ? t.usernameCopied : t.copyUsername"
@@ -1466,7 +1391,6 @@ onUnmounted(() => {
               {{ subtitleText }}
             </p>
 
-            <!-- Badge Blocked -->
             <span
               v-if="isBlockedDM"
               class="mt-2 inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-rose-500/15 border border-rose-500/30 text-[11px] font-semibold text-rose-300"
@@ -1475,7 +1399,6 @@ onUnmounted(() => {
               {{ t.blockedBadge }}
             </span>
 
-            <!-- BARĂ ACȚIUNI RAPIDE -->
             <div class="mt-5 grid gap-2" :class="quickActionColsClass">
               <AppTooltip v-if="showVoiceCall" :text="voiceTooltipText" align="left">
                 <button
@@ -1574,7 +1497,6 @@ onUnmounted(() => {
             </div>
           </div>
 
-          <!-- TABS SECȚIUNI (WAI-ARIA complet) -->
           <div class="px-3 pt-3 pb-2 border-b border-white/5 shrink-0">
             <div role="tablist" :aria-label="t.sectionsAriaLabel" class="grid grid-cols-4 gap-1">
               <button
@@ -1607,40 +1529,36 @@ onUnmounted(() => {
             </div>
           </div>
 
-          <!-- CONȚINUT TAB ACTIV -->
           <div
             :id="getTabPanelId(activeTab)"
             role="tabpanel"
             :aria-labelledby="getTabId(activeTab)"
             class="p-4 flex-1 space-y-4"
           >
-            <!-- 1. TAB ABOUT (Direct Chat) -->
             <template v-if="activeTab === 'about' && !isGroup">
               <div class="p-3.5 rounded-xl bg-slate-950/60 border border-white/5 space-y-1.5">
                 <span class="text-[10px] font-semibold uppercase tracking-wider text-slate-500">
                   {{ t.aboutHeading }}
                 </span>
-                <p class="text-xs text-slate-200 leading-relaxed">
+                <p class="text-xs text-slate-200 leading-relaxed whitespace-pre-line break-words">
                   {{ profile?.bio || t.defaultBio(activeLens) }}
                 </p>
               </div>
 
-              <!-- Prompt contextual -->
               <div
                 v-if="profile?.promptQuestion && profile?.promptAnswer"
                 class="p-3.5 rounded-xl border space-y-1"
                 :class="lensTheme.soft"
               >
                 <div class="flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-wider opacity-90">
-                  <Sparkles :size="12" aria-hidden="true" />
-                  <span>{{ profile.promptQuestion }}</span>
+                  <Sparkles :size="12" class="shrink-0" aria-hidden="true" />
+                  <span class="break-words">{{ profile.promptQuestion }}</span>
                 </div>
-                <p class="text-xs text-white leading-relaxed">
+                <p class="text-xs text-white leading-relaxed whitespace-pre-line break-words">
                   {{ profile.promptAnswer }}
                 </p>
               </div>
 
-              <!-- Metadate -->
               <div
                 v-if="profile?.role || profile?.organization || profile?.location"
                 class="p-3.5 rounded-xl bg-slate-950/60 border border-white/5 space-y-2.5"
@@ -1659,7 +1577,6 @@ onUnmounted(() => {
                 </div>
               </div>
 
-              <!-- Skills / Interests Tags -->
               <div v-if="profile?.tags && profile.tags.length > 0" class="space-y-2">
                 <span class="text-[10px] font-semibold uppercase tracking-wider text-slate-500 px-0.5">
                   {{ activeLens === 'PRO' ? t.skillsHeading : t.interestsHeading }}
@@ -1668,14 +1585,13 @@ onUnmounted(() => {
                   <span
                     v-for="(tag, idx) in profile.tags"
                     :key="`${idx}-${tag}`"
-                    class="px-2.5 py-1 rounded-lg bg-slate-800/80 border border-white/10 text-[11px] font-medium text-slate-200"
+                    class="px-2.5 py-1 rounded-lg bg-slate-800/80 border border-white/10 text-[11px] font-medium text-slate-200 max-w-full truncate"
                   >
                     {{ tag }}
                   </span>
                 </div>
               </div>
 
-              <!-- Link-uri profil sanitizate (blochează javascript:/data:) -->
               <div v-if="safeProfileLinks.length > 0" class="space-y-1.5">
                 <span class="text-[10px] font-semibold uppercase tracking-wider text-slate-500 px-0.5">
                   {{ t.linksHeading }}
@@ -1686,14 +1602,13 @@ onUnmounted(() => {
                   :href="item.url"
                   target="_blank"
                   rel="noopener noreferrer"
-                  class="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-slate-950/60 hover:bg-slate-800/80 border border-white/5 text-xs text-slate-200 transition-colors"
+                  class="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-slate-950/60 hover:bg-slate-800/80 border border-white/5 text-xs text-slate-200 transition-colors outline-none focus-visible:ring-2 focus-visible:ring-slate-500"
                 >
                   <span class="truncate font-medium">{{ item.label }}</span>
                   <ExternalLink :size="13" class="text-slate-400 shrink-0" aria-hidden="true" />
                 </a>
               </div>
 
-              <!-- Grupuri comune interactive -->
               <div v-if="profile?.mutualGroups && profile.mutualGroups.length > 0" class="space-y-1.5">
                 <span class="text-[10px] font-semibold uppercase tracking-wider text-slate-500 px-0.5">
                   {{ t.mutualGroupsHeading(profile.mutualGroups.length) }}
@@ -1712,7 +1627,7 @@ onUnmounted(() => {
                     </span>
                     <ChevronRight
                       :size="14"
-                      class="text-slate-500 group-hover/mg:text-white group-hover/mg:translate-x-0.5 transition-all shrink-0"
+                      class="text-slate-500 group-hover/mg:text-white group-hover/mg:translate-x-0.5 transition-all motion-reduce:transition-none motion-reduce:transform-none shrink-0"
                       aria-hidden="true"
                     />
                   </button>
@@ -1720,7 +1635,6 @@ onUnmounted(() => {
               </div>
             </template>
 
-            <!-- 2. TAB MEMBERS (Group Chat) -->
             <template v-else-if="activeTab === 'members' && isGroup">
               <div
                 v-if="profile?.description"
@@ -1729,7 +1643,7 @@ onUnmounted(() => {
                 <span class="text-[10px] font-semibold uppercase tracking-wider text-slate-500">
                   {{ t.descriptionHeading }}
                 </span>
-                <p class="text-xs text-slate-200 leading-relaxed">
+                <p class="text-xs text-slate-200 leading-relaxed whitespace-pre-line break-words">
                   {{ profile.description }}
                 </p>
                 <p v-if="profile.createdAt" class="text-[10px] text-slate-500 pt-1">
@@ -1737,7 +1651,6 @@ onUnmounted(() => {
                 </p>
               </div>
 
-              <!-- Căutare membri + Add Member (doar Admin) -->
               <div class="flex items-center gap-2">
                 <div class="relative flex-1">
                   <Search
@@ -1748,6 +1661,7 @@ onUnmounted(() => {
                   <input
                     v-model="memberSearchQuery"
                     type="text"
+                    autocomplete="off"
                     :placeholder="t.filterMembersPlaceholder"
                     :aria-label="t.filterMembersAriaLabel"
                     class="w-full bg-slate-950/70 border border-white/10 rounded-xl py-2 pl-8 pr-3 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:ring-2 transition-all"
@@ -1777,7 +1691,6 @@ onUnmounted(() => {
                 </AppTooltip>
               </div>
 
-              <!-- PICKER INLINE: Adăugare coleg -->
               <transition name="fade">
                 <div
                   v-if="isAddMemberOpen && isCurrentUserAdmin"
@@ -1794,6 +1707,7 @@ onUnmounted(() => {
                     ref="addMemberInputRef"
                     v-model="addMemberSearchQuery"
                     type="text"
+                    autocomplete="off"
                     :placeholder="t.searchContactsPlaceholder"
                     :aria-label="t.searchContactsAriaLabel"
                     class="w-full bg-slate-900 border border-white/10 rounded-lg px-3 py-1.5 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:ring-2 transition-all"
@@ -1826,7 +1740,7 @@ onUnmounted(() => {
                       >
                         <img
                           v-if="hasValidMemberAvatar(contact.id, contact.avatarUrl)"
-                          :src="normalizeUrl(contact.avatarUrl) ?? ''"
+                          :src="getSafeAvatarUrl(contact.avatarUrl) ?? ''"
                           referrerpolicy="no-referrer"
                           @error="markMemberAvatarFailed(contact.id, contact.avatarUrl)"
                           alt=""
@@ -1859,9 +1773,7 @@ onUnmounted(() => {
                 </div>
               </transition>
 
-              <!-- Lista membri actuali -->
               <div class="space-y-1">
-                <!-- Rândul utilizatorului curent (unic, exclus din filteredMembers) -->
                 <div
                   v-if="showCurrentUserRow"
                   class="flex items-center gap-2.5 p-2 rounded-xl bg-slate-950/50 border border-white/5"
@@ -1875,8 +1787,8 @@ onUnmounted(() => {
                     "
                   >
                     <img
-                      v-if="hasValidMemberAvatar(currentUserId, resolvedCurrentUserAvatar)"
-                      :src="resolvedCurrentUserAvatar ?? ''"
+                      v-if="hasValidMemberAvatar(currentUserId, resolvedCurrentUserAvatar) && resolvedCurrentUserAvatar"
+                      :src="resolvedCurrentUserAvatar"
                       referrerpolicy="no-referrer"
                       @error="markMemberAvatarFailed(currentUserId, resolvedCurrentUserAvatar)"
                       alt=""
@@ -1930,7 +1842,7 @@ onUnmounted(() => {
                   >
                     <img
                       v-if="hasValidMemberAvatar(member.id, member.avatarUrl)"
-                      :src="normalizeUrl(member.avatarUrl) ?? ''"
+                      :src="getSafeAvatarUrl(member.avatarUrl) ?? ''"
                       referrerpolicy="no-referrer"
                       @error="markMemberAvatarFailed(member.id, member.avatarUrl)"
                       alt=""
@@ -1953,7 +1865,6 @@ onUnmounted(() => {
                     <span v-else class="text-[10px] text-slate-500">{{ t.memberLabel }}</span>
                   </div>
 
-                  <!-- Acțiuni membru -->
                   <div class="flex items-center gap-1 shrink-0">
                     <AppTooltip
                       v-if="isCurrentUserAdmin && confirmRemoveMemberId !== String(member.id)"
@@ -2048,7 +1959,6 @@ onUnmounted(() => {
               </div>
             </template>
 
-            <!-- 3. TAB MEDIA -->
             <template v-else-if="activeTab === 'media'">
               <div
                 v-if="sharedMedia.length === 0"
@@ -2083,7 +1993,7 @@ onUnmounted(() => {
                       decoding="async"
                       draggable="false"
                       @error="markMediaFailed(item.id)"
-                      class="w-full h-full object-cover transition-transform duration-200 group-hover/tile:scale-105"
+                      class="w-full h-full object-cover transition-transform duration-200 motion-reduce:transition-none motion-reduce:transform-none group-hover/tile:scale-105"
                     />
                   </button>
                 </div>
@@ -2106,7 +2016,6 @@ onUnmounted(() => {
               </template>
             </template>
 
-            <!-- 4. TAB FILES -->
             <template v-else-if="activeTab === 'files'">
               <div
                 v-if="sharedFiles.length === 0"
@@ -2185,7 +2094,6 @@ onUnmounted(() => {
               </template>
             </template>
 
-            <!-- 5. TAB LINKS -->
             <template v-else-if="activeTab === 'links'">
               <div
                 v-if="sharedLinks.length === 0"
@@ -2264,7 +2172,6 @@ onUnmounted(() => {
             </template>
           </div>
 
-          <!-- ZONA DE PRIVACY & ACȚIUNI PERICULOASE -->
           <div class="p-4 border-t border-white/10 space-y-1.5 mt-auto">
             <button
               v-if="!isGroup"
@@ -2338,7 +2245,6 @@ onUnmounted(() => {
     </div>
   </transition>
 
-  <!-- GALERIE LIGHTBOX REUTILIZABILĂ -->
   <MediaLightbox
     v-model:active-index="lightboxIndex"
     :items="sharedMedia"
@@ -2373,5 +2279,18 @@ onUnmounted(() => {
 .fade-enter-from,
 .fade-leave-to {
   opacity: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .panel-slide-enter-active,
+  .panel-slide-leave-active,
+  .fade-enter-active,
+  .fade-leave-active {
+    transition: none;
+  }
+  .panel-slide-enter-from,
+  .panel-slide-leave-to {
+    transform: none;
+  }
 }
 </style>

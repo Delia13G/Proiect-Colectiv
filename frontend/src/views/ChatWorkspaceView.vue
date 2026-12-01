@@ -1,23 +1,26 @@
-<!-- frontend/src/views/ChatWorkspaceView.vue -->
 <script setup lang="ts">
-import { ref, computed, watch, onMounted, onUnmounted } from 'vue';
+import { ref, computed, watch, onMounted, onUnmounted, useId } from 'vue';
 import { useRouter } from 'vue-router';
 import { MessageSquare, MessageSquarePlus, Sparkles, ArrowLeft } from 'lucide-vue-next';
-import ChatListView, { type ChatListItem } from '../components/chat/ChatListView.vue';
+import ChatListView from '../components/chat/ChatListView.vue';
 import MainChatView from '../components/chat/MainChatView.vue';
-import NewChatModal, {
-  type ChatContact,
-  type CreateChatPayload,
-} from '../components/chat/NewChatModal.vue';
+import NewChatModal from '../components/chat/NewChatModal.vue';
 import ChatProfilePanel, {
   type ProfilePanelTab,
 } from '../components/chat/ChatProfilePanel.vue';
 import type {
+  ChatCallMode,
+  ChatContact,
   ChatEditPayload,
+  ChatEntityId,
+  ChatLens,
+  ChatListItem,
+  ChatMessage,
   ChatSendPayload,
-} from '../components/chat/ChatInput.vue';
-import type { ChatEntityId, ChatLens, ChatMessage } from '../types/chat';
-import { useChatStore, type CallMode } from '../stores/useChatStore';
+  CreateChatPayload,
+} from '../types/chat';
+import { useChatStore } from '../stores/useChatStore';
+import { useProfileStore } from '../stores/useProfileStore';
 import { getLensTheme, getChatRouteNameForLens } from '../utils/lensTheme';
 
 interface Props {
@@ -31,8 +34,9 @@ const props = withDefaults(defineProps<Props>(), {
 
 const router = useRouter();
 const chatStore = useChatStore();
+const profileStore = useProfileStore();
 
-const PROFILE_PANEL_ID = 'chat-workspace-profile-panel';
+const profilePanelId = `chat-workspace-profile-panel-${useId()}`;
 
 const mainChatRef = ref<InstanceType<typeof MainChatView> | null>(null);
 const isNewChatModalOpen = ref(false);
@@ -63,7 +67,6 @@ const activeChat = computed(() =>
   chatStore.getChatById(props.activeLens, currentChatId.value)
 );
 
-// Protecție: deschide conversația doar dacă ID-ul din URL chiar există pe lentila activă
 const hasOpenChat = computed(
   () => currentChatId.value !== null && activeChat.value !== null
 );
@@ -93,7 +96,12 @@ const activeCallControls = computed(() =>
   chatStore.getCallControls(currentChatId.value)
 );
 
-// Marchează conversația ca citită la deschidere și închide panoul dacă nu ai chat valid
+const effectiveCurrentUserAvatar = computed(
+  () =>
+    profileStore.getEffectiveAvatarForLens(props.activeLens) ??
+    chatStore.currentUserAvatarUrl
+);
+
 watch(
   [currentChatId, activeChat],
   ([id, chat]) => {
@@ -106,7 +114,6 @@ watch(
   { immediate: true }
 );
 
-// Resetare overlay-uri la schimbarea lentilei (PRO / SOCIAL / DATE)
 watch(
   () => props.activeLens,
   () => {
@@ -116,7 +123,8 @@ watch(
 );
 
 const navigateToChat = (id: ChatEntityId) => {
-  router.push({
+  if (currentChatId.value !== null && String(currentChatId.value) === String(id)) return;
+  void router.push({
     name: chatRouteName.value,
     params: { id: String(id) },
   });
@@ -129,12 +137,10 @@ const handleSelectChat = (chat: ChatListItem) => {
 
 const handleBackToList = () => {
   isProfilePanelOpen.value = false;
-  router.push({ name: chatRouteName.value });
+  if (currentChatId.value === null) return;
+  void router.push({ name: chatRouteName.value });
 };
 
-// ==========================================
-// PANOU PROFIL / GRUP, JUMP-TO-MESSAGE & APELURI
-// ==========================================
 const toggleProfilePanel = (requestedTab: ProfilePanelTab) => {
   if (isProfilePanelOpen.value && profilePanelTab.value === requestedTab) {
     isProfilePanelOpen.value = false;
@@ -155,6 +161,7 @@ const handleOpenMembers = () => {
 const handleJumpToMessage = (messageId: ChatEntityId) => {
   if (
     typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
     window.matchMedia('(max-width: 1279px)').matches
   ) {
     isProfilePanelOpen.value = false;
@@ -162,7 +169,7 @@ const handleJumpToMessage = (messageId: ChatEntityId) => {
   mainChatRef.value?.jumpToMessage(messageId);
 };
 
-const handleToggleCall = (callType: CallMode) => {
+const handleToggleCall = (callType: ChatCallMode) => {
   if (!activeChat.value) return;
   chatStore.toggleCall(props.activeLens, activeChat.value.id, callType);
 };
@@ -171,7 +178,7 @@ const handleLeaveGroup = () => {
   if (!activeChat.value) return;
   chatStore.leaveGroup(props.activeLens, activeChat.value.id);
   isProfilePanelOpen.value = false;
-  router.push({ name: chatRouteName.value });
+  void router.push({ name: chatRouteName.value });
 };
 
 const handleAddMemberToGroup = (contact: ChatContact) => {
@@ -219,9 +226,6 @@ const handleMentionClick = (username: string) => {
   navigateToChat(targetId);
 };
 
-// ==========================================
-// MODAL NEW CHAT & HANDLERE MESAJE
-// ==========================================
 const handleOpenExistingFromModal = (existingId: ChatEntityId) => {
   isNewChatModalOpen.value = false;
   navigateToChat(existingId);
@@ -272,7 +276,6 @@ const handleClearChat = () => {
   chatStore.clearChat(props.activeLens, activeChat.value.id);
 };
 
-// Shortcut Alt+N protejat împotriva AltGr, câmpuri editabile și modale deschise
 const isEditableTarget = (target: EventTarget | null): boolean => {
   if (!(target instanceof HTMLElement)) return false;
   if (target.isContentEditable) return true;
@@ -281,7 +284,7 @@ const isEditableTarget = (target: EventTarget | null): boolean => {
 };
 
 const handleGlobalShortcut = (e: KeyboardEvent) => {
-  if (e.defaultPrevented || e.repeat) return;
+  if (e.defaultPrevented || e.repeat || e.isComposing || e.key === 'Process') return;
   if (isEditableTarget(e.target)) return;
   if (
     typeof document !== 'undefined' &&
@@ -303,21 +306,27 @@ const handleGlobalShortcut = (e: KeyboardEvent) => {
 };
 
 onMounted(() => {
-  isMac.value = /Mac|iPhone|iPad|iPod/i.test(navigator.userAgent);
-  window.addEventListener('keydown', handleGlobalShortcut);
+  if (typeof navigator !== 'undefined') {
+    isMac.value = /Mac|iPhone|iPad|iPod/i.test(navigator.userAgent);
+  }
+  if (typeof window !== 'undefined') {
+    window.addEventListener('keydown', handleGlobalShortcut);
+  }
 });
 
 onUnmounted(() => {
-  window.removeEventListener('keydown', handleGlobalShortcut);
+  if (typeof window !== 'undefined') {
+    window.removeEventListener('keydown', handleGlobalShortcut);
+  }
 });
 </script>
 
 <template>
   <div class="relative flex h-full w-full min-h-0 overflow-hidden bg-slate-950">
-    <!-- COLOANA 1: Lista de conversații -->
     <aside
+      aria-label="Conversations list"
       class="h-full min-h-0 shrink-0 flex-col lg:w-80 xl:w-[340px]"
-      :class="hasOpenChat ? 'hidden lg:flex' : 'flex w-full'"
+      :class="hasOpenChat || hasInvalidChatId ? 'hidden lg:flex' : 'flex w-full'"
     >
       <ChatListView
         variant="sidebar"
@@ -333,8 +342,8 @@ onUnmounted(() => {
       />
     </aside>
 
-    <!-- COLOANA 2: Conversația activă sau Empty / Not-Found State -->
     <section
+      aria-label="Active conversation"
       class="flex-1 min-w-0 h-full min-h-0 flex-col"
       :class="hasOpenChat || hasInvalidChatId ? 'flex' : 'hidden lg:flex'"
     >
@@ -355,8 +364,8 @@ onUnmounted(() => {
         :is-blocked="isActiveChatBlocked"
         :is-profile-open="isProfilePanelOpen"
         :is-members-open="isProfilePanelOpen && profilePanelTab === 'members'"
-        :profile-panel-id="PROFILE_PANEL_ID"
-        :members-panel-id="PROFILE_PANEL_ID"
+        :profile-panel-id="profilePanelId"
+        :members-panel-id="profilePanelId"
         :unread-chats-count="unreadChatsCount"
         :interactive-mentions="true"
         @back="handleBackToList"
@@ -374,7 +383,6 @@ onUnmounted(() => {
         @mention-click="handleMentionClick"
       />
 
-      <!-- Conversație inexistentă (ex. URL cu ID șters sau din altă lentilă) -->
       <div
         v-else-if="hasInvalidChatId"
         class="flex-1 flex flex-col items-center justify-center p-8 text-center bg-slate-950/40 select-none"
@@ -398,7 +406,6 @@ onUnmounted(() => {
         </button>
       </div>
 
-      <!-- Empty State când nu e selectată nicio conversație -->
       <div
         v-else
         class="flex-1 flex flex-col items-center justify-center p-8 text-center bg-slate-950/40 select-none"
@@ -423,7 +430,7 @@ onUnmounted(() => {
           <button
             type="button"
             @click="isNewChatModalOpen = true"
-            class="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-sm font-semibold text-white shadow-lg transition-all hover:opacity-95 active:scale-95 cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-white/60"
+            class="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-sm font-semibold text-white shadow-lg transition-all motion-reduce:transition-none motion-reduce:transform-none hover:opacity-95 active:scale-95 cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-white/60"
             :class="lensAccent.bg"
           >
             <MessageSquarePlus :size="17" aria-hidden="true" />
@@ -451,13 +458,12 @@ onUnmounted(() => {
       </div>
     </section>
 
-    <!-- COLOANA 3 / DRAWER: Profil Persoană sau Detalii Grup -->
     <ChatProfilePanel
       v-if="hasOpenChat && activeChat"
       :open="isProfilePanelOpen"
       :active-lens="activeLens"
       :conversation-id="activeChat.id"
-      :panel-id="PROFILE_PANEL_ID"
+      :panel-id="profilePanelId"
       :is-group="activeIsGroup"
       :user="activeDirectUser"
       :group="activeGroup"
@@ -469,7 +475,7 @@ onUnmounted(() => {
       :available-contacts="lensContacts"
       :current-user-id="chatStore.currentUserId"
       :current-user-name="chatStore.currentUserName"
-      :current-user-avatar-url="chatStore.currentUserAvatarUrl"
+      :current-user-avatar-url="effectiveCurrentUserAvatar"
       :initial-tab="profilePanelTab"
       :calls="activeCallControls"
       :connection-status="chatStore.connectionStatus"
@@ -492,7 +498,6 @@ onUnmounted(() => {
       @jump-to-message="handleJumpToMessage"
     />
 
-    <!-- MODAL CREARE CONVERSAȚIE / GRUP -->
     <NewChatModal
       :open="isNewChatModalOpen"
       :active-lens="activeLens"

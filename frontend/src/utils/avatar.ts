@@ -1,7 +1,7 @@
-// src/utils/avatar.ts
+// frontend/src/utils/avatar.ts
 export interface AvatarTone {
-  surface: string;
-  border: string;
+  readonly surface: string;
+  readonly border: string;
 }
 
 const AVATAR_PALETTE: readonly AvatarTone[] = [
@@ -20,25 +20,95 @@ const FALLBACK_TONE: AvatarTone = {
   border: 'border-slate-700/60',
 };
 
-/** Extrage 1 sau 2 inițiale fără a tăia emoji-uri sau caractere Unicode compuse. */
+const EDGE_NON_ALNUM_RE = /^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu;
+
+interface GraphemeSegmenter {
+  segment(input: string): Iterable<{ segment: string }>;
+}
+
+// Singleton la nivel de modul (compatibil cu orice target tsconfig, fără alocări repetate în v-for)
+const graphemeSegmenter: GraphemeSegmenter | null = (() => {
+  if (typeof Intl === 'undefined') return null;
+  const SegmenterCtor = (
+    Intl as typeof Intl & {
+      Segmenter?: new (
+        locale?: string,
+        options?: { granularity: 'grapheme' }
+      ) => GraphemeSegmenter;
+    }
+  ).Segmenter;
+  return SegmenterCtor ? new SegmenterCtor(undefined, { granularity: 'grapheme' }) : null;
+})();
+
+const toGraphemes = (input: string): string[] => {
+  if (!input) return [];
+  if (graphemeSegmenter) {
+    const result: string[] = [];
+    for (const { segment } of graphemeSegmenter.segment(input)) {
+      result.push(segment);
+    }
+    return result;
+  }
+  return Array.from(input);
+};
+
+const firstUpperGrapheme = (word: string): string => {
+  const first = toGraphemes(word)[0];
+  if (!first) return '';
+  return toGraphemes(first.toUpperCase())[0] ?? first;
+};
+
+/**
+ * Extrage 1 sau 2 inițiale curate (ignoră paranteze, simboluri, @),
+ * fără a rupe diacritice compuse sau emoji-uri multi-codepoint.
+ */
 export function getAvatarInitials(name?: string | null, maxChars: 1 | 2 = 2): string {
   const trimmed = name?.trim();
   if (!trimmed) return '';
-  const parts = trimmed.split(/\s+/);
-  if (maxChars === 1 || parts.length === 1) {
-    return [...parts[0]].slice(0, maxChars).join('').toUpperCase();
+
+  const normalized = trimmed.normalize('NFC');
+  const limit = maxChars === 1 ? 1 : 2;
+
+  const cleanedParts = normalized
+    .split(/\s+/)
+    .map((token) => token.replace(EDGE_NON_ALNUM_RE, ''))
+    .filter((token) => token.length > 0);
+
+  // Fallback pentru nume formate exclusiv din emoji/simboluri (ex. "🚀")
+  if (cleanedParts.length === 0) {
+    return toGraphemes(normalized).slice(0, limit).join('').toUpperCase();
   }
-  return ([...parts[0]][0] + [...parts[parts.length - 1]][0]).toUpperCase();
+
+  const firstPart = cleanedParts[0]!;
+  if (limit === 1 || cleanedParts.length === 1) {
+    return toGraphemes(firstPart.toUpperCase()).slice(0, limit).join('');
+  }
+
+  const lastPart = cleanedParts[cleanedParts.length - 1]!;
+  return `${firstUpperGrapheme(firstPart)}${firstUpperGrapheme(lastPart)}`;
 }
 
-/** Returnează o culoare consistentă (deterministă) pe baza numelui. */
-export function getAvatarTone(name?: string | null): AvatarTone {
-  const trimmed = name?.trim();
-  if (!trimmed) return FALLBACK_TONE;
+/**
+ * Returnează o culoare deterministă (insensibilă la casing, spații și NFC/NFD).
+ * Acceptă nume sau ID (ChatEntityId) ca seed.
+ */
+export function getAvatarTone(seed?: string | number | null): AvatarTone {
+  if (seed === null || seed === undefined) return FALLBACK_TONE;
 
-  let hash = 0;
-  for (const char of trimmed) {
-    hash = (hash * 31 + (char.codePointAt(0) ?? 0)) >>> 0;
+  const normalized = String(seed)
+    .trim()
+    .normalize('NFC')
+    .replace(/\s+/g, ' ')
+    .toLowerCase();
+
+  if (!normalized) return FALLBACK_TONE;
+
+  // FNV-1a 32-bit: zero alocări de iterator, aritmetică strictă pe int32
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < normalized.length; i++) {
+    hash ^= normalized.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
   }
-  return AVATAR_PALETTE[hash % AVATAR_PALETTE.length];
+
+  return AVATAR_PALETTE[(hash >>> 0) % AVATAR_PALETTE.length] ?? FALLBACK_TONE;
 }
