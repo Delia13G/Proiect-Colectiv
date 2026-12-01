@@ -7,6 +7,7 @@ import {
   nextTick,
   onMounted,
   onUnmounted,
+  useId,
   type Component,
 } from 'vue';
 import { Briefcase, Users, Flame, PauseCircle } from 'lucide-vue-next';
@@ -21,8 +22,6 @@ export interface ProfileLensSwitcherProps {
   idPrefix?: string;
   disabled?: boolean;
 }
-
-let instanceSeq = 0;
 
 const props = withDefaults(defineProps<ProfileLensSwitcherProps>(), {
   dirtySections: () => ({}),
@@ -83,10 +82,9 @@ const LENS_TABS: readonly LensTabConfig[] = [
   },
 ] as const;
 
-const instanceId = ++instanceSeq;
-const resolvedPrefix = computed(() => props.idPrefix || `profile-lens-${instanceId}`);
+const generatedId = useId();
+const resolvedPrefix = computed(() => props.idPrefix || `profile-lens-${generatedId}`);
 
-// Normalizare defensivă pentru a garanta că roving tabindex nu rămâne niciodată blocat
 const activeLens = computed<ChatLens>(() =>
   LENS_TABS.some((t) => t.id === props.modelValue) ? props.modelValue : 'PRO'
 );
@@ -95,19 +93,50 @@ const activeTabConfig = computed<LensTabConfig>(
   () => LENS_TABS.find((t) => t.id === activeLens.value) ?? LENS_TABS[0]!
 );
 
+const getTabId = (lens: ChatLens) => `${resolvedPrefix.value}-tab-${lens.toLowerCase()}`;
+const activeTabId = computed(() => getTabId(activeLens.value));
+
+const renderedTabs = computed(() =>
+  LENS_TABS.map((tab) => {
+    const isActive = activeLens.value === tab.id;
+    const isPaused = !props.activeStates[tab.id];
+    const isDirty = Boolean(props.dirtySections[tab.id]);
+    const rawError = props.errorCounts[tab.id] ?? 0;
+    const errorCount = Number.isFinite(rawError) && rawError > 0 ? Math.floor(rawError) : 0;
+    const errorBadge = errorCount > 99 ? '99+' : String(errorCount);
+
+    const ariaParts = [`${tab.label} profile`];
+    if (isPaused) ariaParts.push('paused');
+    if (errorCount > 0) {
+      ariaParts.push(`${errorCount} validation ${errorCount === 1 ? 'error' : 'errors'}`);
+    }
+    if (isDirty) ariaParts.push('unsaved changes');
+
+    return {
+      ...tab,
+      tabId: getTabId(tab.id),
+      isActive,
+      isPaused,
+      isDirty,
+      errorCount,
+      errorBadge,
+      ariaLabel: ariaParts.join(', '),
+    };
+  })
+);
+
 const tablistRef = ref<HTMLElement | null>(null);
 const tabButtonRefs = new Map<ChatLens, HTMLButtonElement>();
 const isPillTransitionEnabled = ref(false);
 const pillMetrics = ref({ x: 0, y: 0, width: 0, height: 0, visible: false });
 
 let isUnmounted = false;
+let lastMeasuredLens: ChatLens | null = null;
 let measureRafId: number | null = null;
 let enableTransitionRafA: number | null = null;
 let enableTransitionRafB: number | null = null;
 let resizeObserver: ResizeObserver | null = null;
 let usingWindowResize = false;
-
-const getTabId = (lens: ChatLens) => `${resolvedPrefix.value}-tab-${lens.toLowerCase()}`;
 
 const setTabRef = (lens: ChatLens, el: unknown) => {
   if (el instanceof HTMLButtonElement) tabButtonRefs.set(lens, el);
@@ -129,7 +158,6 @@ const cancelTransitionEnable = () => {
 const enableTransitionAfterCommit = () => {
   if (typeof window === 'undefined') return;
   cancelTransitionEnable();
-  // Double-rAF garantează că frame-ul fără tranziție a fost pictat înainte de reactivare
   enableTransitionRafA = window.requestAnimationFrame(() => {
     enableTransitionRafA = null;
     if (isUnmounted) return;
@@ -149,13 +177,15 @@ const pillStyle = computed(() => ({
   opacity: pillMetrics.value.visible ? 1 : 0,
 }));
 
-const measurePillNow = (animate: boolean) => {
+const measurePillNow = () => {
   if (isUnmounted) return;
 
-  const btn = tabButtonRefs.get(activeLens.value);
+  const currentLens = activeLens.value;
+  const btn = tabButtonRefs.get(currentLens);
   if (!btn || btn.offsetWidth === 0 || btn.offsetHeight === 0) {
     cancelTransitionEnable();
     isPillTransitionEnabled.value = false;
+    lastMeasuredLens = null;
     if (pillMetrics.value.visible) {
       pillMetrics.value = { ...pillMetrics.value, visible: false };
     }
@@ -167,6 +197,7 @@ const measurePillNow = (animate: boolean) => {
   const nextWidth = btn.offsetWidth;
   const nextHeight = btn.offsetHeight;
   const prev = pillMetrics.value;
+  const lensChanged = lastMeasuredLens !== null && lastMeasuredLens !== currentLens;
 
   const unchanged =
     prev.visible &&
@@ -175,9 +206,11 @@ const measurePillNow = (animate: boolean) => {
     prev.width === nextWidth &&
     prev.height === nextHeight;
 
+  lastMeasuredLens = currentLens;
+
   if (unchanged) return;
 
-  const shouldAnimate = animate && prev.visible;
+  const shouldAnimate = lensChanged && prev.visible;
   if (!shouldAnimate) {
     isPillTransitionEnabled.value = false;
   } else {
@@ -198,10 +231,10 @@ const measurePillNow = (animate: boolean) => {
   }
 };
 
-const scheduleMeasure = (animate: boolean) => {
+const scheduleMeasure = () => {
   if (isUnmounted) return;
   if (typeof window === 'undefined') {
-    measurePillNow(animate);
+    measurePillNow();
     return;
   }
   if (measureRafId !== null) {
@@ -209,14 +242,14 @@ const scheduleMeasure = (animate: boolean) => {
   }
   measureRafId = window.requestAnimationFrame(() => {
     measureRafId = null;
-    measurePillNow(animate);
+    measurePillNow();
   });
 };
 
-const handleWindowResize = () => scheduleMeasure(false);
+const handleWindowResize = () => scheduleMeasure();
 
 watch(activeLens, () => {
-  nextTick(() => scheduleMeasure(true));
+  nextTick(scheduleMeasure);
 });
 
 const selectLens = (lens: ChatLens, focusTab = false) => {
@@ -232,7 +265,16 @@ const selectLens = (lens: ChatLens, focusTab = false) => {
 };
 
 const handleTabKeyDown = (event: KeyboardEvent) => {
-  if (props.disabled) return;
+  if (
+    props.disabled ||
+    event.altKey ||
+    event.ctrlKey ||
+    event.metaKey ||
+    event.shiftKey
+  ) {
+    return;
+  }
+
   const currentIdx = LENS_TABS.findIndex((t) => t.id === activeLens.value);
   if (currentIdx === -1) return;
 
@@ -253,49 +295,33 @@ const handleTabKeyDown = (event: KeyboardEvent) => {
   }
 };
 
-const getErrorCount = (lens: ChatLens): number => {
-  const raw = props.errorCounts[lens] ?? 0;
-  return Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : 0;
-};
-
-const formatErrorCount = (count: number): string => (count > 99 ? '99+' : String(count));
-const isLensDirty = (lens: ChatLens): boolean => Boolean(props.dirtySections[lens]);
-const isLensPaused = (lens: ChatLens): boolean => !props.activeStates[lens];
-
-const getTabAriaLabel = (tab: LensTabConfig): string => {
-  const parts = [`${tab.label} profile`];
-  if (isLensPaused(tab.id)) parts.push('paused');
-  const errCount = getErrorCount(tab.id);
-  if (errCount > 0) parts.push(`${errCount} validation ${errCount === 1 ? 'error' : 'errors'}`);
-  if (isLensDirty(tab.id)) parts.push('unsaved changes');
-  return parts.join(', ');
-};
-
 const focusActiveTab = () => {
   tabButtonRefs.get(activeLens.value)?.focus();
 };
 
 const recalculate = () => {
-  nextTick(() => scheduleMeasure(false));
+  nextTick(scheduleMeasure);
 };
 
-defineExpose({ focusActiveTab, recalculate });
+defineExpose({ focusActiveTab, recalculate, activeTabId });
 
 onMounted(() => {
   if (typeof ResizeObserver !== 'undefined' && tablistRef.value) {
-    resizeObserver = new ResizeObserver(() => scheduleMeasure(false));
+    resizeObserver = new ResizeObserver(scheduleMeasure);
     resizeObserver.observe(tablistRef.value);
   } else if (typeof window !== 'undefined') {
     usingWindowResize = true;
     window.addEventListener('resize', handleWindowResize);
   }
 
-  nextTick(() => measurePillNow(false));
+  nextTick(measurePillNow);
 
   if (typeof document !== 'undefined' && 'fonts' in document) {
-    document.fonts.ready.then(() => {
-      if (!isUnmounted) scheduleMeasure(false);
-    });
+    void document.fonts.ready
+      .then(() => {
+        if (!isUnmounted) scheduleMeasure();
+      })
+      .catch(() => {});
   }
 });
 
@@ -327,7 +353,6 @@ onUnmounted(() => {
     aria-label="Lens profile editor switcher"
     class="relative grid grid-cols-3 gap-1.5 p-1.5 rounded-2xl bg-slate-950/80 border border-white/10 shadow-xl select-none"
   >
-    <!-- Sliding Pill (GPU translate3d, snap instant pe resize, animație doar la switch) -->
     <div
       aria-hidden="true"
       class="pointer-events-none absolute top-0 left-0 rounded-xl backdrop-blur-md ease-[cubic-bezier(0.25,1,0.5,1)] will-change-transform motion-reduce:transition-none"
@@ -341,55 +366,52 @@ onUnmounted(() => {
     />
 
     <button
-      v-for="tab in LENS_TABS"
-      :id="getTabId(tab.id)"
+      v-for="tab in renderedTabs"
+      :id="tab.tabId"
       :key="tab.id"
       :ref="(el) => setTabRef(tab.id, el)"
       type="button"
       role="tab"
       :disabled="disabled"
-      :aria-selected="activeLens === tab.id"
-      :aria-controls="activeLens === tab.id ? panelId : undefined"
-      :aria-label="getTabAriaLabel(tab)"
-      :tabindex="activeLens === tab.id ? 0 : -1"
+      :aria-selected="tab.isActive"
+      :aria-controls="tab.isActive ? panelId : undefined"
+      :aria-label="tab.ariaLabel"
+      :tabindex="tab.isActive ? 0 : -1"
       @click="selectLens(tab.id)"
       @keydown="handleTabKeyDown"
-      class="relative z-10 flex flex-col sm:flex-row items-center justify-center gap-1 sm:gap-2 px-2 sm:px-3 py-2.5 rounded-xl transition-[color,opacity,transform] duration-200 active:scale-[0.98] motion-reduce:transition-none motion-reduce:transform-none cursor-pointer outline-none focus-visible:ring-2 disabled:opacity-50 disabled:cursor-not-allowed"
+      class="relative z-10 min-w-0 flex flex-col sm:flex-row items-center justify-center gap-1 sm:gap-2 px-2 sm:px-3 py-2.5 rounded-xl transition-[color,opacity,transform] duration-200 enabled:active:scale-[0.98] motion-reduce:transition-none motion-reduce:transform-none cursor-pointer outline-none focus-visible:ring-2 disabled:opacity-50 disabled:cursor-not-allowed"
       :class="[
         tab.focusRingClass,
-        activeLens === tab.id
+        tab.isActive
           ? tab.activeTextClass
-          : isLensPaused(tab.id)
+          : tab.isPaused
             ? 'text-slate-500 hover:text-slate-300'
             : 'text-slate-400 hover:text-slate-200',
       ]"
     >
       <component :is="tab.icon" :size="16" class="shrink-0" aria-hidden="true" />
 
-      <div class="flex flex-col items-center sm:items-start min-w-0">
-        <div class="flex items-center gap-1.5">
+      <div class="flex flex-col items-center sm:items-start min-w-0 max-w-full">
+        <div class="flex items-center gap-1.5 max-w-full">
           <span class="text-xs font-extrabold tracking-wider">{{ tab.label }}</span>
 
-          <!-- Indicator erori validare pe tab -->
           <span
-            v-if="getErrorCount(tab.id) > 0"
+            v-if="tab.errorCount > 0"
             aria-hidden="true"
             class="min-w-[16px] h-4 px-1 rounded-full bg-rose-500 text-white text-[9px] font-bold leading-none tabular-nums flex items-center justify-center shadow-sm"
           >
-            {{ formatErrorCount(getErrorCount(tab.id)) }}
+            {{ tab.errorBadge }}
           </span>
 
-          <!-- Punct discret pentru modificări nesalvate -->
           <span
-            v-else-if="isLensDirty(tab.id)"
+            v-else-if="tab.isDirty"
             aria-hidden="true"
             class="w-1.5 h-1.5 rounded-full shrink-0"
             :class="tab.dirtyDotClass"
           />
 
-          <!-- Iconiță discretă dacă lentila e pe Pauză -->
           <PauseCircle
-            v-if="isLensPaused(tab.id)"
+            v-if="tab.isPaused"
             :size="12"
             class="text-slate-400 shrink-0"
             aria-hidden="true"
@@ -397,10 +419,10 @@ onUnmounted(() => {
         </div>
 
         <span
-          class="hidden md:inline text-[10px] font-medium truncate transition-colors duration-200"
-          :class="activeLens === tab.id ? 'text-slate-300' : 'text-slate-400'"
+          class="hidden md:block max-w-full text-[10px] font-medium truncate transition-colors duration-200 motion-reduce:transition-none"
+          :class="tab.isActive ? 'text-slate-300' : 'text-slate-400'"
         >
-          {{ isLensPaused(tab.id) ? 'Paused' : tab.caption }}
+          {{ tab.isPaused ? 'Paused' : tab.caption }}
         </span>
       </div>
     </button>

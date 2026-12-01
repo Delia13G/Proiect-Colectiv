@@ -1,4 +1,3 @@
-<!-- src/components/chat/ChatListView.vue -->
 <script setup lang="ts">
 import { ref, computed, watch, nextTick, onMounted, onUnmounted } from 'vue';
 import {
@@ -30,11 +29,20 @@ import {
 import AppTooltip from '../ui/AppTooltip.vue';
 import { useChatDrafts } from '../../composables/useChatDrafts';
 import { getAvatarInitials, getAvatarTone } from '../../utils/avatar';
+import { getLensTheme } from '../../utils/lensTheme';
+import { PRESENCE_DOT_CLASSES } from '../../utils/presence';
+import {
+  collapseWhitespace,
+  foldText,
+  splitHighlightedParts,
+  type HighlightSegment,
+} from '../../utils/text';
+import { sanitizeSafeUrl } from '../../utils/url';
 import type { ConnectionStatus } from './ChatHeader.vue';
+import type { ChatLens, ChatPresenceStatus } from '../../types/chat';
 
-export type ChatLens = 'PRO' | 'SOCIAL' | 'DATE';
+export type { ChatLens, ChatPresenceStatus };
 export type MessageDeliveryStatus = 'sending' | 'sent' | 'delivered' | 'read' | 'failed';
-export type ChatPresenceStatus = 'online' | 'away' | 'busy' | 'dnd' | 'offline';
 export type ChatMessagePreviewKind =
   | 'text'
   | 'image'
@@ -51,9 +59,7 @@ export interface ChatListItem {
   message?: string | null;
   lastMessageKind?: ChatMessagePreviewKind;
   lastMessageSenderName?: string | null;
-  /** Timestamp real pentru sortare automată și formatare relativă */
   lastMessageAt?: string | number | Date | null;
-  /** Override opțional pentru eticheta afișată dacă nu se furnizează lastMessageAt */
   timestamp?: string;
   unread: number;
   avatarUrl?: string | null;
@@ -65,7 +71,6 @@ export interface ChatListItem {
   isMuted?: boolean;
   isLastMessageMine?: boolean;
   deliveryStatus?: MessageDeliveryStatus;
-  /** Override opțional (dacă draft-ul vine din Pinia/backend în loc de useChatDrafts) */
   draft?: string | null;
 }
 
@@ -162,61 +167,9 @@ const DEFAULT_LABELS: ChatListLabels = {
         : `${count} conversations found`,
 };
 
-export interface ChatListLensTheme {
-  text: string;
-  bg: string;
-  hover: string;
-  activeRow: string;
-  focusRing: string;
-  tabActive: string;
-  mark: string;
-}
-
-// 100% clase statice pentru Tailwind JIT/v4
-const LENS_THEMES: Record<ChatLens, ChatListLensTheme> = {
-  DATE: {
-    text: 'text-rose-400',
-    bg: 'bg-rose-500',
-    hover: 'hover:bg-rose-500/10',
-    activeRow: 'bg-rose-500/15 ring-1 ring-rose-500/30',
-    focusRing: 'focus:ring-rose-500/50 focus:border-rose-500/50',
-    tabActive: 'bg-rose-500/20 text-rose-300 border-rose-500/30',
-    mark: 'bg-rose-500/30 text-rose-100',
-  },
-  SOCIAL: {
-    text: 'text-emerald-400',
-    bg: 'bg-emerald-500',
-    hover: 'hover:bg-emerald-500/10',
-    activeRow: 'bg-emerald-500/15 ring-1 ring-emerald-500/30',
-    focusRing: 'focus:ring-emerald-500/50 focus:border-emerald-500/50',
-    tabActive: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30',
-    mark: 'bg-emerald-500/30 text-emerald-100',
-  },
-  PRO: {
-    text: 'text-indigo-400',
-    bg: 'bg-indigo-500',
-    hover: 'hover:bg-indigo-500/10',
-    activeRow: 'bg-indigo-500/15 ring-1 ring-indigo-500/30',
-    focusRing: 'focus:ring-indigo-500/50 focus:border-indigo-500/50',
-    tabActive: 'bg-indigo-500/20 text-indigo-300 border-indigo-500/30',
-    mark: 'bg-indigo-500/30 text-indigo-100',
-  },
-};
-
-const PRESENCE_DOT_CLASSES: Record<ChatPresenceStatus, string> = {
-  online: 'bg-emerald-500',
-  away: 'bg-amber-400',
-  busy: 'bg-rose-500',
-  dnd: 'bg-rose-500',
-  offline: '',
-};
-
 const FUTURE_SKEW_TOLERANCE_MS = 5 * 60_000;
-
-interface HighlightSegment {
-  text: string;
-  match: boolean;
-}
+const CONTEXT_MENU_WIDTH = 192;
+const CONTEXT_MENU_HEIGHT = 136;
 
 interface DisplayRow {
   key: string;
@@ -231,7 +184,8 @@ interface DisplayRow {
   draft: string;
   previewText: string;
   previewKind: ChatMessagePreviewKind;
-  timestampLabel: string;
+  timestampMs: number | null;
+  fallbackTimestamp: string;
   nameParts: HighlightSegment[];
   previewParts: HighlightSegment[];
   draftParts: HighlightSegment[];
@@ -287,82 +241,12 @@ const t = computed<ChatListLabels>(() => ({
   },
 }));
 
-const theme = computed(() => LENS_THEMES[props.activeLens] ?? LENS_THEMES.PRO);
+const theme = computed(() => getLensTheme(props.activeLens).chatList);
 const isSidebar = computed(() => props.variant === 'sidebar');
 const showGroupsTab = computed(() => props.activeLens !== 'DATE');
 
-// ==========================================
-// 1. DRAFT-URI REACTIVE (același tab + multi-tab)
-// ==========================================
 const { drafts: sharedDrafts } = useChatDrafts();
 
-// ==========================================
-// 2. NORMALIZARE UNICODE (Căutare + Highlight fără diacritice, XSS-safe)
-// ==========================================
-const collapseWhitespace = (value: string): string => value.replace(/\s+/g, ' ').trim();
-
-const foldText = (input: string): string =>
-  input
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .toLowerCase();
-
-const highlightDiacriticInsensitive = (
-  text: string,
-  foldedQuery: string
-): HighlightSegment[] => {
-  if (!text) return [];
-  if (!foldedQuery) return [{ text, match: false }];
-
-  let folded = '';
-  const charMap: Array<{ start: number; end: number }> = [];
-
-  for (let i = 0; i < text.length; ) {
-    const codePoint = text.codePointAt(i);
-    const step = codePoint !== undefined && codePoint > 0xffff ? 2 : 1;
-    const rawChar = text.slice(i, i + step);
-    const foldedChar = rawChar
-      .normalize('NFD')
-      .replace(/[\u0300-\u036f]/g, '')
-      .toLowerCase();
-
-    for (let k = 0; k < foldedChar.length; k++) {
-      folded += foldedChar[k];
-      charMap.push({ start: i, end: i + step });
-    }
-    i += step;
-  }
-
-  const segments: HighlightSegment[] = [];
-  let cursor = 0;
-  let searchFrom = 0;
-
-  while (searchFrom < folded.length) {
-    const idx = folded.indexOf(foldedQuery, searchFrom);
-    if (idx === -1) break;
-
-    const firstMap = charMap[idx];
-    const lastMap = charMap[idx + foldedQuery.length - 1];
-    if (!firstMap || !lastMap) break;
-
-    if (firstMap.start > cursor) {
-      segments.push({ text: text.slice(cursor, firstMap.start), match: false });
-    }
-    segments.push({ text: text.slice(firstMap.start, lastMap.end), match: true });
-    cursor = lastMap.end;
-    searchFrom = idx + foldedQuery.length;
-  }
-
-  if (cursor < text.length) {
-    segments.push({ text: text.slice(cursor), match: false });
-  }
-
-  return segments.length > 0 ? segments : [{ text, match: false }];
-};
-
-// ==========================================
-// 3. FORMATARE RELATIVĂ TIMESTAMP (cu actualizare automată la 60s)
-// ==========================================
 const nowTick = ref(Date.now());
 let clockTimer: ReturnType<typeof setInterval> | null = null;
 
@@ -401,7 +285,6 @@ const parseTimestampMs = (value?: string | number | Date | null): number | null 
 const formatRelativeTimestamp = (ms: number, referenceNow: number): string => {
   const date = new Date(ms);
 
-  // Toleranță mică pentru diferențe de ceas client/server în jurul miezului nopții
   if (ms > referenceNow && ms - referenceNow <= FUTURE_SKEW_TOLERANCE_MS) {
     return timeFormatter.value.format(date);
   }
@@ -418,15 +301,10 @@ const formatRelativeTimestamp = (ms: number, referenceNow: number): string => {
   return fullDateFormatter.value.format(date);
 };
 
-// ==========================================
-// 4. AVATARE & DEDUPLICARE
-// ==========================================
 const failedAvatars = ref<Set<string>>(new Set());
 
-const normalizeUrl = (url?: string | null): string | null => {
-  const trimmed = url?.trim();
-  return trimmed ? trimmed : null;
-};
+const getSafeAvatarUrl = (url?: string | null): string | null =>
+  sanitizeSafeUrl(url, { allowBlob: true, allowRelative: true });
 
 const getAvatarKey = (id: string | number, avatarUrl: string | null) =>
   `${String(id)}:${avatarUrl ?? ''}`;
@@ -459,7 +337,6 @@ watch(
   }
 );
 
-// Deduplicare după id (protecție WebSocket)
 const uniqueChats = computed<ChatListItem[]>(() => {
   const seen = new Set<string>();
   const result: ChatListItem[] = [];
@@ -482,9 +359,6 @@ const isActiveChat = (chatId: string | number) =>
   props.activeChatId !== undefined &&
   String(props.activeChatId) === String(chatId);
 
-// ==========================================
-// 5. SEARCH, FILTRE, SORTARE & DISPLAY ROWS PRECALCULATE
-// ==========================================
 const searchQuery = ref('');
 const activeFilter = ref<ChatFilterTab>('all');
 const searchInputRef = ref<HTMLInputElement | null>(null);
@@ -519,11 +393,11 @@ const resolvePreviewText = (chat: ChatListItem): string => {
 
 const displayRows = computed<DisplayRow[]>(() => {
   const query = foldedQuery.value;
-  const referenceNow = nowTick.value;
   const draftsSnapshot = sharedDrafts.value;
   const failedSnapshot = failedAvatars.value;
+  const isConnected = props.connectionStatus === 'connected';
 
-  const candidates: Array<{ row: DisplayRow; timestampMs: number | null }> = [];
+  const candidates: DisplayRow[] = [];
 
   for (const chat of uniqueChats.value) {
     const key = String(chat.id);
@@ -551,41 +425,38 @@ const displayRows = computed<DisplayRow[]>(() => {
       if (!matchesName && !matchesMessage && !matchesDraft) continue;
     }
 
-    const avatarUrl = normalizeUrl(chat.avatarUrl);
+    const avatarUrl = getSafeAvatarUrl(chat.avatarUrl);
     const hasValidAvatar =
       Boolean(avatarUrl) && !failedSnapshot.has(getAvatarKey(chat.id, avatarUrl));
 
-    const timestampMs = parseTimestampMs(chat.lastMessageAt);
-    const timestampLabel =
-      timestampMs !== null
-        ? formatRelativeTimestamp(timestampMs, referenceNow)
-        : (chat.timestamp ?? '');
+    const presenceDotClass =
+      isConnected && chat.status && chat.status !== 'offline'
+        ? PRESENCE_DOT_CLASSES[chat.status]
+        : '';
 
     candidates.push({
-      timestampMs,
-      row: {
-        key,
-        chat,
-        isActive: active,
-        avatarUrl,
-        hasValidAvatar,
-        initials: getAvatarInitials(safeName, 2) || '?',
-        avatarTone: getAvatarTone(safeName),
-        presenceDotClass: chat.status ? PRESENCE_DOT_CLASSES[chat.status] : '',
-        unreadCount,
-        draft: rawDraft,
-        previewText,
-        previewKind: chat.lastMessageKind ?? 'text',
-        timestampLabel,
-        nameParts: highlightDiacriticInsensitive(safeName, query),
-        previewParts: highlightDiacriticInsensitive(previewText, query),
-        draftParts: rawDraft ? highlightDiacriticInsensitive(rawDraft, query) : [],
-      },
+      key,
+      chat,
+      isActive: active,
+      avatarUrl,
+      hasValidAvatar,
+      initials: getAvatarInitials(safeName, 2) || '?',
+      avatarTone: getAvatarTone(safeName),
+      presenceDotClass,
+      unreadCount,
+      draft: rawDraft,
+      previewText,
+      previewKind: chat.lastMessageKind ?? 'text',
+      timestampMs: parseTimestampMs(chat.lastMessageAt),
+      fallbackTimestamp: chat.timestamp ?? '',
+      nameParts: splitHighlightedParts(safeName, query),
+      previewParts: splitHighlightedParts(previewText, query),
+      draftParts: rawDraft ? splitHighlightedParts(rawDraft, query) : [],
     });
   }
 
   candidates.sort((a, b) => {
-    const pinDiff = Number(Boolean(b.row.chat.isPinned)) - Number(Boolean(a.row.chat.isPinned));
+    const pinDiff = Number(Boolean(b.chat.isPinned)) - Number(Boolean(a.chat.isPinned));
     if (pinDiff !== 0) return pinDiff;
 
     if (a.timestampMs !== null && b.timestampMs !== null) {
@@ -596,7 +467,19 @@ const displayRows = computed<DisplayRow[]>(() => {
     return 0;
   });
 
-  return candidates.map((entry) => entry.row);
+  return candidates;
+});
+
+const timestampLabels = computed<Record<string, string>>(() => {
+  const referenceNow = nowTick.value;
+  const labels: Record<string, string> = {};
+  for (const row of displayRows.value) {
+    labels[row.key] =
+      row.timestampMs !== null
+        ? formatRelativeTimestamp(row.timestampMs, referenceNow)
+        : row.fallbackTimestamp;
+  }
+  return labels;
 });
 
 const resetFilters = () => {
@@ -606,7 +489,6 @@ const resetFilters = () => {
   searchInputRef.value?.focus();
 };
 
-// Anunț aria-live debounced pentru rezultate căutare / filtrare
 const liveSearchAnnouncement = ref('');
 let announceTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -625,9 +507,6 @@ watch([foldedQuery, activeFilter, () => displayRows.value.length], () => {
   }, 400);
 });
 
-// ==========================================
-// 6. NAVIGARE RAPIDĂ DIN TASTATURĂ (Search -> ArrowDown/Up -> Enter)
-// ==========================================
 const highlightedIndex = ref(-1);
 const rowRefs = new Map<string, HTMLElement>();
 const rowButtonRefs = new Map<string, HTMLButtonElement>();
@@ -646,6 +525,7 @@ const scrollHighlightedIntoView = () => {
   const row = displayRows.value[highlightedIndex.value];
   if (!row) return;
   rowRefs.get(row.key)?.scrollIntoView({ block: 'nearest' });
+  liveSearchAnnouncement.value = row.chat.name;
 };
 
 watch([foldedQuery, activeFilter], () => {
@@ -662,7 +542,7 @@ watch(displayRows, (rows) => {
 });
 
 const onSearchKeyDown = (event: KeyboardEvent) => {
-  if (event.isComposing || event.keyCode === 229) return;
+  if (event.isComposing || event.key === 'Process') return;
   const count = displayRows.value.length;
 
   if (event.key === 'ArrowDown' && count > 0) {
@@ -683,9 +563,10 @@ const onSearchKeyDown = (event: KeyboardEvent) => {
   if (event.key === 'Enter' && count > 0) {
     const targetIdx =
       highlightedIndex.value >= 0 ? highlightedIndex.value : count === 1 ? 0 : -1;
-    if (targetIdx >= 0 && displayRows.value[targetIdx]) {
+    const targetRow = targetIdx >= 0 ? displayRows.value[targetIdx] : undefined;
+    if (targetRow) {
       event.preventDefault();
-      handleSelectChat(displayRows.value[targetIdx].chat);
+      handleSelectChat(targetRow.chat);
       highlightedIndex.value = -1;
     }
     return;
@@ -707,28 +588,23 @@ const onSearchBlur = () => {
   highlightedIndex.value = -1;
 };
 
-// ==========================================
-// 7. ACȚIUNI RAPIDE & MENIU CONTEXTUAL (Desktop Hover + Right-Click + Mobil)
-// ==========================================
 const focusedActionsKey = ref<string | null>(null);
 const openMenuKey = ref<string | null>(null);
-const openMenuPlacement = ref<'down' | 'up'>('down');
-const contextMenuRefs = new Map<string, HTMLElement>();
+const contextMenuPosition = ref({ top: 0, left: 0 });
+const contextMenuRef = ref<HTMLElement | null>(null);
 const menuTriggerRefs = new Map<string, HTMLButtonElement>();
 let menuOpenedViaTrigger = false;
+let isUnmounted = false;
 
-const setContextMenuRef = (key: string, el: unknown) => {
-  if (el instanceof HTMLElement) contextMenuRefs.set(key, el);
-  else contextMenuRefs.delete(key);
-};
+const openMenuRow = computed<DisplayRow | null>(() => {
+  if (!openMenuKey.value) return null;
+  return displayRows.value.find((row) => row.key === openMenuKey.value) ?? null;
+});
 
 const setMenuTriggerRef = (key: string, el: unknown) => {
   if (el instanceof HTMLButtonElement) menuTriggerRefs.set(key, el);
   else menuTriggerRefs.delete(key);
 };
-
-const getActiveContextMenu = (): HTMLElement | null =>
-  openMenuKey.value ? (contextMenuRefs.get(openMenuKey.value) ?? null) : null;
 
 const onActionsFocusIn = (key: string) => {
   focusedActionsKey.value = key;
@@ -743,27 +619,49 @@ const onActionsFocusOut = (key: string, event: FocusEvent) => {
   }
 };
 
-const computeMenuPlacement = (rowKey: string): 'down' | 'up' => {
-  const rowEl = rowRefs.get(rowKey);
-  if (!rowEl || typeof window === 'undefined') return 'down';
-  const rowRect = rowEl.getBoundingClientRect();
-  const containerBottom = listScrollRef.value
-    ? Math.min(listScrollRef.value.getBoundingClientRect().bottom, window.innerHeight)
-    : window.innerHeight;
-  return containerBottom - rowRect.bottom < 148 ? 'up' : 'down';
+const computeFloatingMenuPosition = (rowKey: string, viaTrigger: boolean, event?: MouseEvent) => {
+  if (typeof window === 'undefined') return { top: 0, left: 0 };
+
+  const margin = 8;
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
+
+  let desiredLeft = margin;
+  let desiredTop = margin;
+
+  if (!viaTrigger && event) {
+    desiredLeft = event.clientX;
+    desiredTop = event.clientY;
+  } else {
+    const anchor = menuTriggerRefs.get(rowKey) ?? rowRefs.get(rowKey);
+    const rect = anchor?.getBoundingClientRect();
+    if (rect) {
+      desiredLeft = rect.right - CONTEXT_MENU_WIDTH;
+      desiredTop =
+        vh - rect.bottom < CONTEXT_MENU_HEIGHT + margin
+          ? rect.top - CONTEXT_MENU_HEIGHT - 4
+          : rect.bottom + 4;
+    }
+  }
+
+  const clampedLeft = Math.max(margin, Math.min(desiredLeft, vw - CONTEXT_MENU_WIDTH - margin));
+  const clampedTop = Math.max(margin, Math.min(desiredTop, vh - CONTEXT_MENU_HEIGHT - margin));
+
+  return { top: Math.round(clampedTop), left: Math.round(clampedLeft) };
 };
 
-const openContextMenu = (rowKey: string, viaTrigger: boolean) => {
+const openContextMenu = (rowKey: string, viaTrigger: boolean, event?: MouseEvent) => {
   if (openMenuKey.value === rowKey && viaTrigger) {
     closeContextMenu(true);
     return;
   }
-  openMenuPlacement.value = computeMenuPlacement(rowKey);
+  contextMenuPosition.value = computeFloatingMenuPosition(rowKey, viaTrigger, event);
   openMenuKey.value = rowKey;
   menuOpenedViaTrigger = viaTrigger;
 
   nextTick(() => {
-    const firstItem = getActiveContextMenu()?.querySelector<HTMLButtonElement>('[role="menuitem"]');
+    if (isUnmounted) return;
+    const firstItem = contextMenuRef.value?.querySelector<HTMLButtonElement>('[role="menuitem"]');
     firstItem?.focus();
   });
 };
@@ -777,6 +675,7 @@ const closeContextMenu = (restoreFocus: boolean) => {
 
   if (restoreFocus) {
     nextTick(() => {
+      if (isUnmounted) return;
       if (viaTrigger) {
         menuTriggerRefs.get(closingKey)?.focus();
       } else {
@@ -801,8 +700,9 @@ const onContextMenuKeyDown = (event: KeyboardEvent) => {
     return;
   }
 
-  const menuEl = getActiveContextMenu();
-  const items = Array.from(menuEl?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]') ?? []);
+  const items = Array.from(
+    contextMenuRef.value?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]') ?? []
+  );
   if (items.length === 0) return;
 
   const currentIdx = items.indexOf(document.activeElement as HTMLButtonElement);
@@ -827,12 +727,17 @@ const handleOutsidePointerDown = (event: PointerEvent) => {
   const target = event.target as Node | null;
   if (!target) return;
 
-  const activeMenu = getActiveContextMenu();
   const trigger = menuTriggerRefs.get(openMenuKey.value);
-  if (activeMenu?.contains(target) || trigger?.contains(target)) {
+  if (contextMenuRef.value?.contains(target) || trigger?.contains(target)) {
     return;
   }
   closeContextMenu(false);
+};
+
+const handleWindowResize = () => {
+  if (openMenuKey.value) {
+    closeContextMenu(false);
+  }
 };
 
 const handleSelectChat = (chat: ChatListItem) => {
@@ -855,9 +760,6 @@ const triggerRead = (chat: ChatListItem) => {
   emit('toggle-read', chat.id);
 };
 
-// ==========================================
-// 8. INFINITE SCROLL (IntersectionObserver + fallback accesibil)
-// ==========================================
 let loadMoreObserver: IntersectionObserver | null = null;
 
 const disconnectObserver = () => {
@@ -902,14 +804,18 @@ watch([listScrollRef, loadMoreSentinelRef, () => props.hasMore], () => {
   nextTick(setupLoadMoreObserver);
 });
 
-// ==========================================
-// 9. SHORTCUT GLOBAL Ctrl+K / ⌘K (SSR-safe, platform-aware, modal-safe)
-// ==========================================
 const onGlobalKeyDown = (event: KeyboardEvent) => {
-  if (!props.enableShortcuts || event.defaultPrevented || event.repeat) return;
+  if (
+    !props.enableShortcuts ||
+    event.defaultPrevented ||
+    event.repeat ||
+    event.isComposing ||
+    event.key === 'Process'
+  ) {
+    return;
+  }
 
   const input = searchInputRef.value;
-  // Verificare sigură pentru vizibilitate (inclusiv în containere position: fixed)
   if (!input || input.getClientRects().length === 0) return;
 
   if (
@@ -931,18 +837,27 @@ const onGlobalKeyDown = (event: KeyboardEvent) => {
 };
 
 onMounted(() => {
-  isMac.value = /Mac|iPhone|iPad|iPod/i.test(navigator.userAgent);
+  if (typeof navigator !== 'undefined') {
+    isMac.value = /Mac|iPhone|iPad|iPod/i.test(navigator.userAgent);
+  }
   clockTimer = setInterval(() => {
     nowTick.value = Date.now();
   }, 60_000);
 
-  window.addEventListener('keydown', onGlobalKeyDown);
+  if (typeof window !== 'undefined') {
+    window.addEventListener('keydown', onGlobalKeyDown);
+    window.addEventListener('resize', handleWindowResize);
+  }
   document.addEventListener('pointerdown', handleOutsidePointerDown);
   nextTick(setupLoadMoreObserver);
 });
 
 onUnmounted(() => {
+  isUnmounted = true;
   disconnectObserver();
+  rowRefs.clear();
+  rowButtonRefs.clear();
+  menuTriggerRefs.clear();
   if (clockTimer) {
     clearInterval(clockTimer);
     clockTimer = null;
@@ -951,7 +866,10 @@ onUnmounted(() => {
     clearTimeout(announceTimer);
     announceTimer = null;
   }
-  window.removeEventListener('keydown', onGlobalKeyDown);
+  if (typeof window !== 'undefined') {
+    window.removeEventListener('keydown', onGlobalKeyDown);
+    window.removeEventListener('resize', handleWindowResize);
+  }
   document.removeEventListener('pointerdown', handleOutsidePointerDown);
 });
 
@@ -974,7 +892,6 @@ defineExpose({
         : 'flex-1 bg-slate-950/40 p-4 sm:p-6 md:p-8'
     "
   >
-    <!-- HEADER, SEARCH UNIFICAT & FILTRE -->
     <div
       :class="
         isSidebar
@@ -990,10 +907,10 @@ defineExpose({
             : 'flex-col md:flex-row md:items-center justify-between'
         "
       >
-        <!-- Titlu (+ buton New Chat aliniat în dreapta în modul sidebar) -->
         <div class="flex items-center justify-between gap-2 min-w-0">
           <div class="min-w-0">
-            <h1
+            <component
+              :is="isSidebar ? 'h2' : 'h1'"
               class="font-bold text-white flex items-center gap-2.5 truncate"
               :class="isSidebar ? 'text-base md:text-lg' : 'text-2xl md:text-3xl mb-1'"
             >
@@ -1003,7 +920,7 @@ defineExpose({
                 aria-hidden="true"
               />
               <span class="truncate">{{ t.title }}</span>
-            </h1>
+            </component>
             <p v-if="!isSidebar" class="text-slate-400 text-sm">
               {{ t.subtitle(activeLens) }}
             </p>
@@ -1017,7 +934,7 @@ defineExpose({
             <button
               type="button"
               @click="emit('new-chat')"
-              class="shrink-0 min-w-[44px] min-h-[44px] md:min-w-[36px] md:min-h-[36px] inline-flex items-center justify-center rounded-xl bg-slate-800/80 hover:bg-slate-700 text-slate-200 transition-all cursor-pointer active:scale-95 outline-none focus-visible:ring-2 focus-visible:ring-white/60"
+              class="shrink-0 min-w-[44px] min-h-[44px] md:min-w-[36px] md:min-h-[36px] inline-flex items-center justify-center rounded-xl bg-slate-800/80 hover:bg-slate-700 text-slate-200 transition-all motion-reduce:transition-none motion-reduce:transform-none cursor-pointer active:scale-95 outline-none focus-visible:ring-2 focus-visible:ring-white/60"
               :aria-label="t.newChatAriaLabel"
             >
               <MessageSquarePlus :size="18" aria-hidden="true" />
@@ -1025,7 +942,6 @@ defineExpose({
           </AppTooltip>
         </div>
 
-        <!-- Bară unificată Search (+ New Chat în modul page) -->
         <div class="flex items-center gap-2" :class="isSidebar ? 'w-full' : 'w-full md:w-auto'">
           <div class="relative flex-1" :class="isSidebar ? 'w-full' : 'md:w-72'">
             <Search
@@ -1037,6 +953,7 @@ defineExpose({
               ref="searchInputRef"
               v-model="searchQuery"
               type="text"
+              autocomplete="off"
               :placeholder="t.searchPlaceholder"
               :aria-label="t.searchAriaLabel"
               @keydown="onSearchKeyDown"
@@ -1075,7 +992,7 @@ defineExpose({
             <button
               type="button"
               @click="emit('new-chat')"
-              class="shrink-0 min-h-[44px] md:min-h-[42px] px-3.5 py-2.5 inline-flex items-center justify-center gap-1.5 rounded-xl font-medium text-sm text-white shadow-md hover:opacity-95 transition-all cursor-pointer active:scale-95 outline-none focus-visible:ring-2 focus-visible:ring-white/60"
+              class="shrink-0 min-h-[44px] md:min-h-[42px] px-3.5 py-2.5 inline-flex items-center justify-center gap-1.5 rounded-xl font-medium text-sm text-white shadow-md hover:opacity-95 transition-all motion-reduce:transition-none motion-reduce:transform-none cursor-pointer active:scale-95 outline-none focus-visible:ring-2 focus-visible:ring-white/60"
               :class="theme.bg"
               :aria-label="t.newChatAriaLabel"
             >
@@ -1086,7 +1003,6 @@ defineExpose({
         </div>
       </div>
 
-      <!-- Filtre rapide (role="group" + aria-pressed) -->
       <div
         class="flex items-center gap-1.5 overflow-x-auto scrollbar-hide"
         role="group"
@@ -1151,12 +1067,10 @@ defineExpose({
       </span>
     </div>
 
-    <!-- CONTAINER LISTĂ CONVERSAȚII -->
     <div
       class="flex-1 min-h-0 flex flex-col overflow-hidden"
       :class="isSidebar ? '' : 'bg-slate-900/50 rounded-2xl border border-white/5'"
     >
-      <!-- 1. Loading Skeleton -->
       <div
         v-if="isLoading"
         class="p-2.5 space-y-1.5 overflow-hidden"
@@ -1182,7 +1096,6 @@ defineExpose({
         </div>
       </div>
 
-      <!-- 2. Error State -->
       <div
         v-else-if="error"
         role="alert"
@@ -1207,7 +1120,6 @@ defineExpose({
         </button>
       </div>
 
-      <!-- 3. Empty State -->
       <div
         v-else-if="displayRows.length === 0"
         class="flex-1 flex flex-col items-center justify-center p-6 text-center gap-3"
@@ -1252,7 +1164,6 @@ defineExpose({
         </button>
       </div>
 
-      <!-- 4. Lista de conversații -->
       <div
         v-else
         ref="listScrollRef"
@@ -1266,7 +1177,7 @@ defineExpose({
           :key="row.key"
           :ref="(el) => setRowRef(row.key, el)"
           role="listitem"
-          @contextmenu.prevent="openContextMenu(row.key, false)"
+          @contextmenu.prevent="openContextMenu(row.key, false, $event)"
           class="relative group flex items-center rounded-xl transition-colors"
           :class="[
             row.isActive ? theme.activeRow : theme.hover,
@@ -1274,7 +1185,6 @@ defineExpose({
             openMenuKey === row.key ? 'z-30' : '',
           ]"
         >
-          <!-- Bară laterală subtilă pentru chat-ul activ în sidebar -->
           <span
             v-if="isSidebar && row.isActive"
             class="absolute left-0 top-2.5 bottom-2.5 w-1 rounded-r-full"
@@ -1282,7 +1192,6 @@ defineExpose({
             aria-hidden="true"
           />
 
-          <!-- Rândul clickabil (fără butoane imbricate) -->
           <button
             :ref="(el) => setRowButtonRef(row.key, el)"
             type="button"
@@ -1291,7 +1200,6 @@ defineExpose({
             class="flex-1 min-w-0 text-left flex items-center gap-3 rounded-xl cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-slate-400"
             :class="isSidebar ? 'p-2.5' : 'p-3 gap-4'"
           >
-            <!-- Avatar cu fallback determinist + prezență / badge grup -->
             <span
               class="relative block shrink-0"
               :class="isSidebar ? 'w-11 h-11' : 'w-12 h-12'"
@@ -1305,9 +1213,9 @@ defineExpose({
                 "
               >
                 <img
-                  v-if="row.hasValidAvatar"
-                  :key="row.avatarUrl ?? ''"
-                  :src="row.avatarUrl ?? ''"
+                  v-if="row.hasValidAvatar && row.avatarUrl"
+                  :key="row.avatarUrl"
+                  :src="row.avatarUrl"
                   referrerpolicy="no-referrer"
                   loading="lazy"
                   decoding="async"
@@ -1319,7 +1227,6 @@ defineExpose({
                 <span v-else aria-hidden="true">{{ row.initials }}</span>
               </span>
 
-              <!-- Badge grup -->
               <span
                 v-if="row.chat.isGroup"
                 class="absolute -bottom-0.5 -right-0.5 w-4 h-4 rounded-full bg-slate-800 border-2 border-slate-900 flex items-center justify-center text-slate-300"
@@ -1328,7 +1235,6 @@ defineExpose({
                 <Users :size="9" />
               </span>
 
-              <!-- Bulină prezență 1-la-1 -->
               <span
                 v-else-if="row.presenceDotClass"
                 class="absolute -bottom-0.5 -right-0.5 w-3 h-3 rounded-full border-2 border-slate-900"
@@ -1337,7 +1243,6 @@ defineExpose({
               />
             </span>
 
-            <!-- Informații conversație -->
             <span class="flex-1 min-w-0 flex flex-col gap-0.5">
               <span class="flex items-center justify-between gap-2">
                 <span class="flex items-center gap-1.5 min-w-0">
@@ -1361,20 +1266,18 @@ defineExpose({
                   />
                 </span>
 
-                <!-- Timestamp: ascuns pe desktop DOAR la hover sau focus pe bara de acțiuni -->
                 <span
-                  class="text-[11px] font-medium shrink-0 tabular-nums transition-opacity [@media(hover:hover)]:group-hover:opacity-0"
+                  class="text-[11px] font-medium shrink-0 tabular-nums transition-opacity motion-reduce:transition-none [@media(hover:hover)]:group-hover:opacity-0"
                   :class="[
                     row.unreadCount > 0 && !row.chat.isMuted ? theme.text : 'text-slate-500',
                     focusedActionsKey === row.key ? '[@media(hover:hover)]:opacity-0' : '',
                   ]"
                 >
-                  {{ row.timestampLabel }}
+                  {{ timestampLabels[row.key] }}
                 </span>
               </span>
 
               <span class="flex items-center justify-between gap-2">
-                <!-- Previzualizare: Typing > Draft > Ultimul mesaj -->
                 <span class="flex items-center gap-1.5 min-w-0 flex-1">
                   <template v-if="row.chat.isTyping">
                     <span
@@ -1403,7 +1306,6 @@ defineExpose({
                   </template>
 
                   <template v-else>
-                    <!-- Status livrare pentru mesajele tale -->
                     <Clock
                       v-if="row.chat.isLastMessageMine && row.chat.deliveryStatus === 'sending'"
                       :size="13"
@@ -1433,7 +1335,6 @@ defineExpose({
                       aria-hidden="true"
                     />
 
-                    <!-- Iconiță discretă pentru mesaje media / apeluri -->
                     <ImageIcon
                       v-if="row.previewKind === 'image'"
                       :size="13"
@@ -1491,9 +1392,8 @@ defineExpose({
                   </template>
                 </span>
 
-                <!-- Indicatori dreapta: Pin + Badge necitite -->
                 <span
-                  class="flex items-center gap-1.5 shrink-0 transition-opacity [@media(hover:hover)]:group-hover:opacity-0"
+                  class="flex items-center gap-1.5 shrink-0 transition-opacity motion-reduce:transition-none [@media(hover:hover)]:group-hover:opacity-0"
                   :class="focusedActionsKey === row.key ? '[@media(hover:hover)]:opacity-0' : ''"
                 >
                   <Pin
@@ -1506,18 +1406,17 @@ defineExpose({
                     v-if="row.unreadCount > 0"
                     class="min-w-[20px] h-5 px-1.5 rounded-full text-[10px] font-bold flex items-center justify-center leading-none tabular-nums"
                     :class="row.chat.isMuted ? 'bg-slate-700 text-slate-200' : `${theme.bg} text-white`"
-                    :aria-label="t.unreadBadgeAriaLabel(row.unreadCount)"
                   >
-                    {{ formatUnread(row.unreadCount) }}
+                    <span aria-hidden="true">{{ formatUnread(row.unreadCount) }}</span>
+                    <span class="sr-only">{{ t.unreadBadgeAriaLabel(row.unreadCount) }}</span>
                   </span>
                 </span>
               </span>
             </span>
 
-            <!-- Săgeată vizibilă doar în modul pagină completă -->
             <span
               v-if="!isSidebar"
-              class="text-slate-600 group-hover:text-white transition-all px-1 shrink-0 [@media(hover:hover)]:group-hover:opacity-0"
+              class="text-slate-600 group-hover:text-white transition-all motion-reduce:transition-none px-1 shrink-0 [@media(hover:hover)]:group-hover:opacity-0"
               :class="focusedActionsKey === row.key ? '[@media(hover:hover)]:opacity-0' : ''"
               aria-hidden="true"
             >
@@ -1525,11 +1424,10 @@ defineExpose({
             </span>
           </button>
 
-          <!-- Buton meniu acțiuni pe dispozitive touch (44x44px, nu se suprapune cu badge-ul) -->
           <button
             :ref="(el) => setMenuTriggerRef(row.key, el)"
             type="button"
-            @click.stop="openContextMenu(row.key, true)"
+            @click.stop="openContextMenu(row.key, true, $event)"
             aria-haspopup="menu"
             :aria-expanded="openMenuKey === row.key"
             :aria-label="t.moreActionsFor(row.chat.name)"
@@ -1538,11 +1436,10 @@ defineExpose({
             <MoreVertical :size="16" aria-hidden="true" />
           </button>
 
-          <!-- Acțiuni rapide pe desktop (tooltip jos pe primul rând ca să nu se taie de overflow-y-auto) -->
           <div
             @focusin="onActionsFocusIn(row.key)"
             @focusout="onActionsFocusOut(row.key, $event)"
-            class="hidden [@media(hover:hover)]:flex items-center gap-0.5 absolute right-2 top-1/2 -translate-y-1/2 px-1 py-1 rounded-xl bg-slate-900/95 border border-white/10 shadow-lg transition-opacity"
+            class="hidden [@media(hover:hover)]:flex items-center gap-0.5 absolute right-2 top-1/2 -translate-y-1/2 px-1 py-1 rounded-xl bg-slate-900/95 border border-white/10 shadow-lg transition-opacity motion-reduce:transition-none"
             :class="
               focusedActionsKey === row.key
                 ? 'opacity-100 pointer-events-auto'
@@ -1597,56 +1494,8 @@ defineExpose({
               </button>
             </AppTooltip>
           </div>
-
-          <!-- Meniu contextual accesibil (mobil tap pe MoreVertical + desktop right-click) -->
-          <div
-            v-if="openMenuKey === row.key"
-            :ref="(el) => setContextMenuRef(row.key, el)"
-            role="menu"
-            :aria-label="t.moreActionsFor(row.chat.name)"
-            @keydown="onContextMenuKeyDown"
-            class="absolute right-2 z-50 min-w-[180px] rounded-xl bg-slate-900/95 backdrop-blur-md border border-white/10 shadow-2xl p-1"
-            :class="openMenuPlacement === 'up' ? 'bottom-full mb-1' : 'top-full mt-1'"
-          >
-            <button
-              type="button"
-              role="menuitem"
-              @click.stop="triggerPin(row.chat)"
-              class="w-full px-3 py-2 rounded-lg text-xs font-medium text-slate-200 hover:bg-slate-800 focus-visible:bg-slate-800 flex items-center gap-2.5 text-left cursor-pointer outline-none"
-            >
-              <Pin
-                :size="14"
-                :class="row.chat.isPinned ? `${theme.text} fill-current` : 'text-slate-400'"
-                aria-hidden="true"
-              />
-              <span>{{ row.chat.isPinned ? t.unpinChat : t.pinChat }}</span>
-            </button>
-
-            <button
-              type="button"
-              role="menuitem"
-              @click.stop="triggerMute(row.chat)"
-              class="w-full px-3 py-2 rounded-lg text-xs font-medium text-slate-200 hover:bg-slate-800 focus-visible:bg-slate-800 flex items-center gap-2.5 text-left cursor-pointer outline-none"
-            >
-              <Bell v-if="row.chat.isMuted" :size="14" class="text-slate-400" aria-hidden="true" />
-              <BellOff v-else :size="14" class="text-slate-400" aria-hidden="true" />
-              <span>{{ row.chat.isMuted ? t.unmuteChat : t.muteChat }}</span>
-            </button>
-
-            <button
-              type="button"
-              role="menuitem"
-              @click.stop="triggerRead(row.chat)"
-              class="w-full px-3 py-2 rounded-lg text-xs font-medium text-slate-200 hover:bg-slate-800 focus-visible:bg-slate-800 flex items-center gap-2.5 text-left cursor-pointer outline-none"
-            >
-              <MailOpen v-if="row.unreadCount > 0" :size="14" class="text-slate-400" aria-hidden="true" />
-              <Mail v-else :size="14" class="text-slate-400" aria-hidden="true" />
-              <span>{{ row.unreadCount > 0 ? t.markAsRead : t.markAsUnread }}</span>
-            </button>
-          </div>
         </div>
 
-        <!-- Sentinel Infinite Scroll + buton accesibil fallback -->
         <div
           v-if="hasMore || isLoadingMore"
           ref="loadMoreSentinelRef"
@@ -1671,6 +1520,57 @@ defineExpose({
         </div>
       </div>
     </div>
+
+    <Teleport to="body">
+      <div
+        v-if="openMenuRow"
+        ref="contextMenuRef"
+        role="menu"
+        :aria-label="t.moreActionsFor(openMenuRow.chat.name)"
+        @keydown="onContextMenuKeyDown"
+        :style="{
+          top: `${contextMenuPosition.top}px`,
+          left: `${contextMenuPosition.left}px`,
+        }"
+        class="fixed z-[120] min-w-[180px] rounded-xl bg-slate-900/95 backdrop-blur-md border border-white/10 shadow-2xl p-1"
+      >
+        <button
+          type="button"
+          role="menuitem"
+          @click.stop="triggerPin(openMenuRow.chat)"
+          class="w-full px-3 py-2 rounded-lg text-xs font-medium text-slate-200 hover:bg-slate-800 focus-visible:bg-slate-800 flex items-center gap-2.5 text-left cursor-pointer outline-none"
+        >
+          <Pin
+            :size="14"
+            :class="openMenuRow.chat.isPinned ? `${theme.text} fill-current` : 'text-slate-400'"
+            aria-hidden="true"
+          />
+          <span>{{ openMenuRow.chat.isPinned ? t.unpinChat : t.pinChat }}</span>
+        </button>
+
+        <button
+          type="button"
+          role="menuitem"
+          @click.stop="triggerMute(openMenuRow.chat)"
+          class="w-full px-3 py-2 rounded-lg text-xs font-medium text-slate-200 hover:bg-slate-800 focus-visible:bg-slate-800 flex items-center gap-2.5 text-left cursor-pointer outline-none"
+        >
+          <Bell v-if="openMenuRow.chat.isMuted" :size="14" class="text-slate-400" aria-hidden="true" />
+          <BellOff v-else :size="14" class="text-slate-400" aria-hidden="true" />
+          <span>{{ openMenuRow.chat.isMuted ? t.unmuteChat : t.muteChat }}</span>
+        </button>
+
+        <button
+          type="button"
+          role="menuitem"
+          @click.stop="triggerRead(openMenuRow.chat)"
+          class="w-full px-3 py-2 rounded-lg text-xs font-medium text-slate-200 hover:bg-slate-800 focus-visible:bg-slate-800 flex items-center gap-2.5 text-left cursor-pointer outline-none"
+        >
+          <MailOpen v-if="openMenuRow.unreadCount > 0" :size="14" class="text-slate-400" aria-hidden="true" />
+          <Mail v-else :size="14" class="text-slate-400" aria-hidden="true" />
+          <span>{{ openMenuRow.unreadCount > 0 ? t.markAsRead : t.markAsUnread }}</span>
+        </button>
+      </div>
+    </Teleport>
   </section>
 </template>
 

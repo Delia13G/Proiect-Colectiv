@@ -1,4 +1,3 @@
-// frontend/src/utils/lensTheme.ts
 import type { ChatLens, ChatTheme } from '../types/chat';
 
 export type AppLens = ChatLens;
@@ -42,7 +41,7 @@ export interface LensThemeConfig {
   chatList: ChatListTheme;
 }
 
-const LENS_THEMES: Record<AppLens, LensThemeConfig> = {
+const LENS_THEMES: Readonly<Record<AppLens, LensThemeConfig>> = {
   PRO: {
     text: 'text-indigo-400',
     bg: 'bg-indigo-500',
@@ -174,17 +173,17 @@ const LENS_THEMES: Record<AppLens, LensThemeConfig> = {
   },
 };
 
-export const normalizeLens = (lens: string): AppLens => {
-  const upper = lens.trim().toUpperCase();
+export const normalizeLens = (lens?: AppLens | string | null): AppLens => {
+  const upper = (lens ?? '').trim().toUpperCase();
   if (upper === 'SOCIAL' || upper === 'DATE') return upper;
   return 'PRO';
 };
 
-export const getLensTheme = (lens: AppLens | string): LensThemeConfig =>
+export const getLensTheme = (lens?: AppLens | string | null): LensThemeConfig =>
   LENS_THEMES[normalizeLens(lens)];
 
 export const getChatRouteNameForLens = (
-  lens: AppLens | string
+  lens?: AppLens | string | null
 ): 'pro-chats' | 'social-chats' | 'dating-chats' => {
   const normalized = normalizeLens(lens);
   if (normalized === 'SOCIAL') return 'social-chats';

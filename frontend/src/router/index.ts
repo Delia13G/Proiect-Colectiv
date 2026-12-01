@@ -1,11 +1,13 @@
-
 import {
   createRouter,
   createWebHistory,
+  isNavigationFailure,
   type RouteLocationNormalized,
+  type RouteLocationRaw,
 } from 'vue-router';
 import LoginView from '../views/LoginView.vue';
 import type { ChatEntityId, ChatLens } from '../types/chat';
+import { getSafeScrollBehavior } from '../utils/dom';
 import { getChatRouteNameForLens, normalizeLens } from '../utils/lensTheme';
 
 declare module 'vue-router' {
@@ -15,10 +17,55 @@ declare module 'vue-router' {
     hideLayout?: boolean;
     compactSidebar?: boolean;
     requiresAuth?: boolean;
+    guestOnly?: boolean;
   }
 }
 
+export interface RouterAuthConfig {
+  isAuthenticated: () => boolean | Promise<boolean>;
+  defaultAuthenticatedRoute?: RouteLocationRaw;
+}
+
 const APP_TITLE = 'Cliq';
+const CHUNK_RELOAD_KEY_PREFIX = 'cliq:chunk-reload:';
+const CHUNK_ERROR_RE =
+  /Failed to fetch dynamically imported module|Importing a module script failed|Loading chunk [\d]+ failed|error loading dynamically imported module/i;
+
+let authGuardConfig: RouterAuthConfig | null = null;
+
+export const configureRouterAuth = (config: RouterAuthConfig): void => {
+  authGuardConfig = config;
+};
+
+export const resetRouterAuth = (): void => {
+  authGuardConfig = null;
+};
+
+export const sanitizeRedirectPath = (raw: unknown): string | null => {
+  const value = Array.isArray(raw) ? raw[0] : raw;
+  if (typeof value !== 'string') return null;
+
+  const trimmed = value.trim();
+  if (
+    !trimmed.startsWith('/') ||
+    trimmed.startsWith('//') ||
+    trimmed.startsWith('/\\') ||
+    /[\u0000-\u001F\u007F]/.test(trimmed)
+  ) {
+    return null;
+  }
+
+  if (
+    trimmed === '/login' ||
+    trimmed.startsWith('/login?') ||
+    trimmed === '/register' ||
+    trimmed.startsWith('/register?')
+  ) {
+    return null;
+  }
+
+  return trimmed;
+};
 
 const parseChatRouteProps =
   (lens: ChatLens) =>
@@ -37,7 +84,10 @@ const router = createRouter({
   scrollBehavior(to, from, savedPosition) {
     if (savedPosition) return savedPosition;
 
-    // Nu reseta scroll-ul la schimbarea conversației active în același workspace split-view
+    if (to.hash) {
+      return { el: to.hash, behavior: getSafeScrollBehavior('smooth') };
+    }
+
     if (to.name && to.name === from.name && to.meta.compactSidebar) {
       return false;
     }
@@ -53,18 +103,14 @@ const router = createRouter({
       path: '/login',
       name: 'login',
       component: LoginView,
-      meta: { title: 'Sign in', hideLayout: true },
+      meta: { title: 'Sign in', hideLayout: true, guestOnly: true },
     },
     {
       path: '/register',
       name: 'register',
       component: () => import('../views/RegisterView.vue'),
-      meta: { title: 'Create account', hideLayout: true },
+      meta: { title: 'Create account', hideLayout: true, guestOnly: true },
     },
-
-    // ==========================================
-    // LENTILA DATE + SPLIT-VIEW CHAT
-    // ==========================================
     {
       path: '/dating',
       name: 'dating',
@@ -78,10 +124,6 @@ const router = createRouter({
       meta: { title: 'Date Chats', lens: 'DATE', compactSidebar: true, requiresAuth: true },
       props: parseChatRouteProps('DATE'),
     },
-
-    // ==========================================
-    // LENTILA PRO
-    // ==========================================
     {
       path: '/pro',
       component: () => import('../views/ProView.vue'),
@@ -106,21 +148,22 @@ const router = createRouter({
           redirect: (to) => {
             const rawLens = Array.isArray(to.query.lens) ? to.query.lens[0] : to.query.lens;
             const targetLens = typeof rawLens === 'string' ? normalizeLens(rawLens) : 'PRO';
-            const { lens: _droppedLens, ...restQuery } = to.query;
+            const rawId = Array.isArray(to.params.id) ? to.params.id[0] : to.params.id;
+            const cleanId = typeof rawId === 'string' ? rawId.trim() : '';
+
+            const restQuery = Object.fromEntries(
+              Object.entries(to.query).filter(([key]) => key !== 'lens')
+            );
 
             return {
               name: getChatRouteNameForLens(targetLens),
-              params: { id: to.params.id },
+              ...(cleanId ? { params: { id: cleanId } } : {}),
               query: restQuery,
             };
           },
         },
       ],
     },
-
-    // ==========================================
-    // LENTILA SOCIAL + SPLIT-VIEW CHAT
-    // ==========================================
     {
       path: '/social',
       name: 'Social',
@@ -140,18 +183,12 @@ const router = createRouter({
       component: () => import('../views/SocialGroupsView.vue'),
       meta: { title: 'Social Groups', lens: 'SOCIAL', requiresAuth: true },
     },
-
-    // ==========================================
-    // EDITARE PROFIL
-    // ==========================================
     {
       path: '/profile',
       name: 'profile',
       component: () => import('../views/ProfileEditView.vue'),
       meta: { title: 'Edit Profile', compactSidebar: true, requiresAuth: true },
     },
-
-    // Fallback pentru rute inexistente
     {
       path: '/:pathMatch(.*)*',
       redirect: { name: 'login' },
@@ -159,9 +196,56 @@ const router = createRouter({
   ],
 });
 
-router.afterEach((to) => {
+router.beforeEach(async (to) => {
+  if (!authGuardConfig) return true;
+
+  const authenticated = await authGuardConfig.isAuthenticated();
+
+  if (to.meta.requiresAuth && !authenticated) {
+    const redirect = sanitizeRedirectPath(to.fullPath);
+    return {
+      name: 'login',
+      ...(redirect ? { query: { redirect } } : {}),
+    };
+  }
+
+  if (to.meta.guestOnly && authenticated) {
+    const redirect = sanitizeRedirectPath(to.query.redirect);
+    return redirect ?? authGuardConfig.defaultAuthenticatedRoute ?? { name: 'pro-home' };
+  }
+
+  return true;
+});
+
+router.afterEach((to, _from, failure) => {
+  if (isNavigationFailure(failure)) return;
+
+  if (typeof sessionStorage !== 'undefined') {
+    try {
+      sessionStorage.removeItem(`${CHUNK_RELOAD_KEY_PREFIX}${to.fullPath}`);
+    } catch {
+      // Ignore storage restrictions
+    }
+  }
+
   if (typeof document === 'undefined') return;
   document.title = to.meta.title ? `${to.meta.title} · ${APP_TITLE}` : APP_TITLE;
+});
+
+router.onError((error, to) => {
+  if (typeof window === 'undefined' || typeof sessionStorage === 'undefined') return;
+
+  const message = error instanceof Error ? error.message : String(error ?? '');
+  if (!CHUNK_ERROR_RE.test(message)) return;
+
+  const reloadKey = `${CHUNK_RELOAD_KEY_PREFIX}${to.fullPath}`;
+  try {
+    if (sessionStorage.getItem(reloadKey)) return;
+    sessionStorage.setItem(reloadKey, '1');
+    window.location.assign(router.resolve(to.fullPath).href);
+  } catch {
+    // Ignore storage restrictions
+  }
 });
 
 export default router;

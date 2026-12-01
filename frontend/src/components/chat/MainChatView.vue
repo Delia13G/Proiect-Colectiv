@@ -1,4 +1,3 @@
-<!-- src/components/chat/MainChatView.vue -->
 <script setup lang="ts">
 import {
   ref,
@@ -7,6 +6,7 @@ import {
   nextTick,
   onMounted,
   onUnmounted,
+  useId,
   type ComponentPublicInstance,
 } from 'vue';
 import {
@@ -32,7 +32,6 @@ import ChatHeader, {
   type ChatHeaderPanelsState,
   type ChatHeaderSubject,
   type ConnectionStatus,
-  type PresenceStatus,
 } from './ChatHeader.vue';
 import GroupChatHeader, {
   type GroupChatHeaderLabels,
@@ -58,7 +57,10 @@ import MediaLightbox, {
   type MediaLightboxLabels,
 } from './MediaLightbox.vue';
 import AppTooltip from '../ui/AppTooltip.vue';
+import { getSafeScrollBehavior } from '../../utils/dom';
 import { getLensTheme } from '../../utils/lensTheme';
+import { normalizePresenceStatus } from '../../utils/presence';
+import { foldText } from '../../utils/text';
 import type {
   ChatEntityId,
   ChatLens,
@@ -173,7 +175,6 @@ export interface MainChatViewProps {
   membersPanelId?: string;
   isMuted?: boolean;
   isBlocked?: boolean;
-  /** Override opțional din store; dacă lipsește, se derivă din membrii grupului / user. */
   mentionUsers?: Array<string | MentionUser>;
   commands?: SlashCommand[];
   interactiveMentions?: boolean;
@@ -184,8 +185,6 @@ export interface MainChatViewProps {
 const GROUP_WINDOW_MS = 5 * 60 * 1000;
 const CONFIRM_RESET_MS = 4000;
 const HIGHLIGHT_DURATION_MS = 1800;
-
-let viewInstanceSeq = 0;
 
 const props = withDefaults(defineProps<MainChatViewProps>(), {
   isGroup: false,
@@ -235,9 +234,9 @@ const emit = defineEmits<{
   'jump-to-missing-message': [messageId: ChatEntityId];
 }>();
 
-const instanceId = ++viewInstanceSeq;
-const optionsMenuId = `chat-options-menu-${instanceId}`;
-const searchPanelId = `chat-search-bar-${instanceId}`;
+const generatedId = useId();
+const optionsMenuId = `chat-options-menu-${generatedId}`;
+const searchPanelId = `chat-search-bar-${generatedId}`;
 
 const t = computed<MainChatViewLabels>(() => ({
   ...DEFAULT_LABELS,
@@ -251,26 +250,6 @@ const searchFocusClass = computed(() => lensTheme.value.ring);
 
 const isGroupChat = computed(() => Boolean(props.isGroup || props.group));
 
-// ==========================================
-// 1. HELPERE UNICODE & MAPARE HEADER / CALLS / PANELS
-// ==========================================
-const foldText = (value: string): string =>
-  value
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .toLowerCase();
-
-const normalizePresence = (raw?: string | null): PresenceStatus | null => {
-  const s = raw?.trim().toLowerCase();
-  if (!s) return null;
-  if (s === 'online') return 'online';
-  if (s === 'away' || s === 'idle') return 'away';
-  if (s === 'busy') return 'busy';
-  if (s === 'dnd' || s.includes('disturb')) return 'dnd';
-  if (s === 'offline') return 'offline';
-  return null;
-};
-
 const partnerDisplayName = computed(() =>
   isGroupChat.value
     ? (props.group?.name?.trim() || 'Group')
@@ -279,7 +258,7 @@ const partnerDisplayName = computed(() =>
 
 const directHeaderSubject = computed<ChatHeaderSubject | null>(() => {
   if (!props.user) return null;
-  const presence = normalizePresence(props.user.status);
+  const presence = normalizePresenceStatus(props.user.status);
   const customSubtitle =
     presence === null && props.user.status?.trim() ? props.user.status.trim() : undefined;
 
@@ -317,9 +296,6 @@ const effectiveCalls = computed<ChatHeaderCallControls>(() => {
   };
 });
 
-// ==========================================
-// 2. REFS COMPONENTE & STĂRI LOCALE UI
-// ==========================================
 const headerWrapperRef = ref<HTMLElement | null>(null);
 const chatHeaderRef = ref<InstanceType<typeof ChatHeader> | null>(null);
 const groupHeaderRef = ref<InstanceType<typeof GroupChatHeader> | null>(null);
@@ -332,6 +308,7 @@ const isSearchOpen = ref(false);
 const isOptionsOpen = ref(false);
 const confirmClearChat = ref(false);
 let confirmClearTimer: ReturnType<typeof setTimeout> | null = null;
+let isUnmounted = false;
 
 const headerPanels = computed<ChatHeaderPanelsState>(() => ({
   profile: { isOpen: props.isProfileOpen, controlsId: props.profilePanelId },
@@ -345,11 +322,13 @@ const groupHeaderPanels = computed<GroupChatHeaderPanelsState>(() => ({
 }));
 
 const focusHeaderOptionsButton = () => {
+  if (isUnmounted) return;
   if (isGroupChat.value) groupHeaderRef.value?.focusOptionsButton?.();
   else chatHeaderRef.value?.focusOptionsButton?.();
 };
 
 const focusHeaderSearchButton = () => {
+  if (isUnmounted) return;
   if (isGroupChat.value) groupHeaderRef.value?.focusSearchButton?.();
   else chatHeaderRef.value?.focusSearchButton?.();
 };
@@ -379,7 +358,7 @@ const resolvedMentionUsers = computed<Array<string | MentionUser>>(() => {
       {
         id: props.user.id ?? 'partner',
         username:
-          props.user.username?.trim().replace(/^@/, '') ||
+          props.user.username?.trim().replace(/^@+/, '') ||
           slugifyUsername(props.user.name) ||
           'user',
         name: props.user.name,
@@ -391,9 +370,6 @@ const resolvedMentionUsers = computed<Array<string | MentionUser>>(() => {
   return [];
 });
 
-// ==========================================
-// 3. MAP O(1), REPLY & EDIT TARGETS (Fără deep watch)
-// ==========================================
 const messageMap = computed(() => {
   const map = new Map<string, ChatMessage>();
   for (const msg of props.messages) {
@@ -479,7 +455,6 @@ const handleEdit = (payload: ChatEditPayload) => {
   emit('edit-message', payload);
 };
 
-// Urmărire O(1) strict pe mesajul aflat în editare (fără deep watch pe toată lista)
 const activeEditedMessageState = computed(() => {
   if (!editingTarget.value) return null;
   const msg = messageMap.value.get(String(editingTarget.value.id));
@@ -506,7 +481,6 @@ watch(activeEditedMessageState, (state) => {
   }
 });
 
-// Curăță automat reply-ul dacă mesajul original este șters live prin WebSocket
 const activeReplyDeleted = computed(() => {
   if (!replyingTo.value) return false;
   const live = messageMap.value.get(String(replyingTo.value.id));
@@ -517,9 +491,6 @@ watch(activeReplyDeleted, (deleted) => {
   if (deleted) replyingTo.value = null;
 });
 
-// ==========================================
-// 4. SEPARATOARE DE DATĂ & GRUPARE BULE (isGrouped & isLastInGroup)
-// ==========================================
 const isSameCalendarDay = (a: Date, b: Date): boolean =>
   a.getFullYear() === b.getFullYear() &&
   a.getMonth() === b.getMonth() &&
@@ -626,9 +597,6 @@ const renderedMessages = computed<RenderedMessageItem[]>(() => {
   });
 });
 
-// ==========================================
-// 5. SMART AUTO-SCROLL, ANCORARE PREPEND & JUMP-TO-MESSAGE
-// ==========================================
 const isNearBottom = ref(true);
 const pendingNewMessages = ref(0);
 const highlightedMessageId = ref<ChatEntityId | null>(null);
@@ -654,9 +622,10 @@ const handleScroll = () => {
 
 const scrollToBottom = (behavior: ScrollBehavior = 'smooth') => {
   nextTick(() => {
+    if (isUnmounted) return;
     const el = scrollContainerRef.value;
     if (!el) return;
-    el.scrollTo({ top: el.scrollHeight, behavior });
+    el.scrollTo({ top: el.scrollHeight, behavior: getSafeScrollBehavior(behavior) });
     isNearBottom.value = true;
     pendingNewMessages.value = 0;
   });
@@ -677,12 +646,13 @@ const scrollToAndHighlight = (messageId: ChatEntityId): boolean => {
     return false;
   }
 
-  targetEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  targetEl.scrollIntoView({ behavior: getSafeScrollBehavior('smooth'), block: 'center' });
   highlightedMessageId.value = messageId;
 
   if (highlightTimer) clearTimeout(highlightTimer);
   highlightTimer = setTimeout(() => {
     if (
+      !isUnmounted &&
       highlightedMessageId.value !== null &&
       String(highlightedMessageId.value) === String(messageId)
     ) {
@@ -694,7 +664,6 @@ const scrollToAndHighlight = (messageId: ChatEntityId): boolean => {
   return true;
 };
 
-// Detectează precis prepend (paginare istoric) vs append (mesaje noi), imun la swap de ID optimist
 watch(
   () => {
     const list = props.messages;
@@ -716,13 +685,11 @@ watch(
       return;
     }
 
-    // 1. Prima încărcare de mesaje pentru conversație
     if (prevLen === 0 && nextLen > 0) {
       scrollToBottom('auto');
       return;
     }
 
-    // 2. Prepend de mesaje vechi (primul ID s-a schimbat, ultimul ID a rămas la fel)
     if (
       nextLen > prevLen &&
       nextFirstId !== prevFirstId &&
@@ -734,6 +701,7 @@ watch(
       const prevScrollTop = el.scrollTop;
 
       nextTick(() => {
+        if (isUnmounted) return;
         const delta = el.scrollHeight - prevScrollHeight;
         if (delta > 0) {
           el.scrollTop = prevScrollTop + delta;
@@ -742,7 +710,6 @@ watch(
       return;
     }
 
-    // 3. Append real de mesaje noi (lungimea a crescut ȘI ultimul ID s-a schimbat)
     if (nextLen > prevLen && nextLastId && nextLastId !== prevLastId) {
       const lastMsg = props.messages[nextLen - 1];
       if (isNearBottom.value || lastMsg?.isMine) {
@@ -759,7 +726,6 @@ watch(
   { flush: 'pre' }
 );
 
-// Când se termină skeleton-ul inițial și mesajele erau deja în store, poziționăm lista jos
 watch(
   () => props.isLoading,
   (loading, wasLoading) => {
@@ -769,7 +735,6 @@ watch(
   }
 );
 
-// IntersectionObserver pentru încărcarea automată a mesajelor mai vechi la scroll sus
 let topLoadObserver: IntersectionObserver | null = null;
 
 const disconnectTopObserver = () => {
@@ -787,6 +752,7 @@ const triggerLoadMore = () => {
 const setupTopObserver = () => {
   disconnectTopObserver();
   if (
+    isUnmounted ||
     typeof IntersectionObserver === 'undefined' ||
     !props.hasMoreMessages ||
     !scrollContainerRef.value ||
@@ -814,9 +780,6 @@ watch([scrollContainerRef, topLoadMoreSentinelRef, () => props.hasMoreMessages],
   nextTick(setupTopObserver);
 });
 
-// ==========================================
-// 6. CĂUTARE ÎN CONVERSAȚIE (Fără diacritice, stabilă la mesaje noi)
-// ==========================================
 const searchQuery = ref('');
 const searchInputRef = ref<HTMLInputElement | null>(null);
 const currentMatchIndex = ref(0);
@@ -827,7 +790,6 @@ const activeHighlightQuery = computed(() =>
   isSearchOpen.value ? searchQuery.value.trim() : ''
 );
 
-// Rezultate ordonate de la cel mai recent mesaj spre cele mai vechi
 const searchMatches = computed<ChatEntityId[]>(() => {
   const q = foldText(searchQuery.value.trim());
   if (!q) return [];
@@ -849,7 +811,6 @@ const searchMatches = computed<ChatEntityId[]>(() => {
   return ids;
 });
 
-// Sare automat la primul rezultat doar când se schimbă termenul căutat
 watch(searchQuery, (val) => {
   if (searchAnnounceTimer) {
     clearTimeout(searchAnnounceTimer);
@@ -866,18 +827,21 @@ watch(searchQuery, (val) => {
 
   const firstMatch = searchMatches.value[0];
   if (firstMatch !== undefined) {
-    nextTick(() => scrollToAndHighlight(firstMatch));
+    nextTick(() => {
+      if (!isUnmounted) scrollToAndHighlight(firstMatch);
+    });
   } else {
     clearHighlight();
   }
 
   searchAnnounceTimer = setTimeout(() => {
-    searchAnnouncement.value = t.value.searchResultsAnnouncement(searchMatches.value.length);
+    if (!isUnmounted) {
+      searchAnnouncement.value = t.value.searchResultsAnnouncement(searchMatches.value.length);
+    }
     searchAnnounceTimer = null;
   }, 350);
 });
 
-// Păstrează poziția pe același mesaj găsit când intră mesaje noi în fundal
 watch(searchMatches, (nextMatches, prevMatches) => {
   if (!searchQuery.value.trim()) return;
   if (nextMatches.length === 0) {
@@ -902,6 +866,7 @@ const openSearch = () => {
   closeOptionsMenu(false);
   isSearchOpen.value = true;
   nextTick(() => {
+    if (isUnmounted) return;
     searchInputRef.value?.focus();
     searchInputRef.value?.select();
   });
@@ -942,7 +907,7 @@ const goToNewerMatch = () => {
 };
 
 const handleSearchKeyDown = (e: KeyboardEvent) => {
-  if (e.isComposing || e.keyCode === 229) return;
+  if (e.isComposing || e.key === 'Process') return;
   if (e.key === 'Escape') {
     e.preventDefault();
     closeSearch(true);
@@ -953,9 +918,6 @@ const handleSearchKeyDown = (e: KeyboardEvent) => {
   }
 };
 
-// ==========================================
-// 7. DRAG & DROP (Cu dragCounter + auto-reset pe dragend / blur)
-// ==========================================
 const isDragging = ref(false);
 let dragCounter = 0;
 
@@ -972,20 +934,27 @@ const resetDragState = () => {
   isDragging.value = false;
 };
 
+watch(canAcceptFileDrop, (allowed) => {
+  if (!allowed) resetDragState();
+});
+
 const hasDraggedFiles = (e: DragEvent): boolean =>
   Boolean(e.dataTransfer?.types && Array.from(e.dataTransfer.types).includes('Files'));
 
 const onDragEnter = (e: DragEvent) => {
-  if (!canAcceptFileDrop.value || !hasDraggedFiles(e)) return;
+  if (!hasDraggedFiles(e)) return;
   e.preventDefault();
+  if (!canAcceptFileDrop.value) return;
   dragCounter++;
   isDragging.value = true;
 };
 
 const onDragOver = (e: DragEvent) => {
-  if (!canAcceptFileDrop.value || !hasDraggedFiles(e)) return;
+  if (!hasDraggedFiles(e)) return;
   e.preventDefault();
-  if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+  if (e.dataTransfer) {
+    e.dataTransfer.dropEffect = canAcceptFileDrop.value ? 'copy' : 'none';
+  }
 };
 
 const onDragLeave = (e: DragEvent) => {
@@ -998,18 +967,17 @@ const onDragLeave = (e: DragEvent) => {
 };
 
 const onDrop = (e: DragEvent) => {
-  e.preventDefault();
+  if (hasDraggedFiles(e)) {
+    e.preventDefault();
+  }
   resetDragState();
   if (!canAcceptFileDrop.value) return;
   const files = e.dataTransfer?.files;
   if (files && files.length > 0 && chatInputRef.value) {
-    chatInputRef.value.addFilesToStage(Array.from(files));
+    void chatInputRef.value.addFilesToStage(Array.from(files));
   }
 };
 
-// ==========================================
-// 8. MEDIA LIGHTBOX (Delegat complet către MediaLightbox.vue)
-// ==========================================
 const lightboxItems = ref<MediaLightboxItem[]>([]);
 const lightboxActiveIndex = ref<number | null>(null);
 
@@ -1018,9 +986,6 @@ const openLightbox = (payload: MessageImagePreviewPayload) => {
   lightboxActiveIndex.value = payload.index;
 };
 
-// ==========================================
-// 9. MENIU @options (Keyboard A11y, Focus Restore, Auto-reset confirm)
-// ==========================================
 const clearConfirmClearTimer = () => {
   if (confirmClearTimer) {
     clearTimeout(confirmClearTimer);
@@ -1047,7 +1012,9 @@ const toggleOptionsMenu = () => {
   confirmClearChat.value = false;
   clearConfirmClearTimer();
   nextTick(() => {
-    optionsMenuRef.value?.querySelector<HTMLButtonElement>('[role="menuitem"]')?.focus();
+    if (!isUnmounted) {
+      optionsMenuRef.value?.querySelector<HTMLButtonElement>('[role="menuitem"]')?.focus();
+    }
   });
 };
 
@@ -1099,7 +1066,15 @@ const handleOptionsOutsidePointerDown = (e: PointerEvent) => {
 };
 
 const handleGlobalKeyDown = (e: KeyboardEvent) => {
-  if (e.defaultPrevented || e.key !== 'Escape') return;
+  if (
+    e.defaultPrevented ||
+    e.repeat ||
+    e.isComposing ||
+    e.key === 'Process' ||
+    e.key !== 'Escape'
+  ) {
+    return;
+  }
   if (
     typeof document !== 'undefined' &&
     document.querySelector('[aria-modal="true"], dialog[open]')
@@ -1109,6 +1084,11 @@ const handleGlobalKeyDown = (e: KeyboardEvent) => {
   if (isOptionsOpen.value) {
     e.preventDefault();
     closeOptionsMenu(true);
+    return;
+  }
+  if (isSearchOpen.value) {
+    e.preventDefault();
+    closeSearch(true);
   }
 };
 
@@ -1148,9 +1128,6 @@ const handleDelete = (msg: ChatMessage) => {
   emit('delete-message', msg);
 };
 
-// ==========================================
-// 10. CHAT INPUT LABELS (Dynamic disabled placeholder)
-// ==========================================
 const chatInputDisabledPlaceholder = computed(() => {
   if (props.isLoading) return t.value.disabledLoading;
   if (props.isBlocked) return t.value.disabledBlocked;
@@ -1162,9 +1139,6 @@ const mergedInputLabels = computed<Partial<ChatInputLabels>>(() => ({
   disabledPlaceholder: chatInputDisabledPlaceholder.value,
 }));
 
-// ==========================================
-// 11. RESET LA SCHIMBARE CONVERSAȚIE & CLEANUP
-// ==========================================
 watch(
   () => String(props.chatId),
   () => {
@@ -1188,20 +1162,26 @@ onMounted(() => {
   scrollToBottom('auto');
   document.addEventListener('keydown', handleGlobalKeyDown);
   document.addEventListener('pointerdown', handleOptionsOutsidePointerDown);
-  window.addEventListener('dragend', resetDragState);
-  window.addEventListener('blur', resetDragState);
+  if (typeof window !== 'undefined') {
+    window.addEventListener('dragend', resetDragState);
+    window.addEventListener('blur', resetDragState);
+  }
   nextTick(setupTopObserver);
 });
 
 onUnmounted(() => {
+  isUnmounted = true;
   disconnectTopObserver();
+  messageElementMap.clear();
   clearHighlight();
   clearConfirmClearTimer();
   if (searchAnnounceTimer) clearTimeout(searchAnnounceTimer);
   document.removeEventListener('keydown', handleGlobalKeyDown);
   document.removeEventListener('pointerdown', handleOptionsOutsidePointerDown);
-  window.removeEventListener('dragend', resetDragState);
-  window.removeEventListener('blur', resetDragState);
+  if (typeof window !== 'undefined') {
+    window.removeEventListener('dragend', resetDragState);
+    window.removeEventListener('blur', resetDragState);
+  }
 });
 
 defineExpose({
@@ -1222,7 +1202,6 @@ defineExpose({
     @dragleave="onDragLeave"
     @drop="onDrop"
   >
-    <!-- Drag & Drop Overlay -->
     <transition name="fade">
       <div
         v-if="isDragging"
@@ -1240,7 +1219,6 @@ defineExpose({
       </div>
     </transition>
 
-    <!-- HEADER ADAPTIV + BARĂ CĂUTARE UNICĂ + MENIU OPȚIUNI -->
     <div ref="headerWrapperRef" class="shrink-0 relative z-30">
       <GroupChatHeader
         v-if="isGroupChat"
@@ -1285,7 +1263,6 @@ defineExpose({
         @open-profile="emit('open-profile')"
       />
 
-      <!-- BARĂ CĂUTARE ÎN CONVERSAȚIE (unică, fără duplicare între DM și Group) -->
       <transition name="slide-down">
         <div
           v-if="isSearchOpen"
@@ -1302,6 +1279,7 @@ defineExpose({
               ref="searchInputRef"
               v-model="searchQuery"
               type="text"
+              autocomplete="off"
               :placeholder="t.searchPlaceholder"
               :aria-label="t.searchAriaLabel"
               @keydown="handleSearchKeyDown"
@@ -1372,7 +1350,6 @@ defineExpose({
         </div>
       </transition>
 
-      <!-- DROPDOWN OPȚIUNI CONVERSAȚIE (@options, cu navigare tastatură + Members pe mobil) -->
       <transition name="fade-fast">
         <div
           v-if="isOptionsOpen"
@@ -1435,7 +1412,6 @@ defineExpose({
       </transition>
     </div>
 
-    <!-- ZONA DE MESAJE -->
     <div class="flex-1 min-h-0 relative flex flex-col">
       <div
         ref="scrollContainerRef"
@@ -1445,7 +1421,6 @@ defineExpose({
         @scroll.passive="handleScroll"
         class="flex-1 min-h-0 overflow-y-auto px-3 sm:px-4 md:px-6 py-4 flex flex-col scrollbar-hide"
       >
-        <!-- 1. Loading Skeleton -->
         <div
           v-if="isLoading"
           class="flex-1 flex flex-col justify-end gap-4 py-2"
@@ -1466,7 +1441,6 @@ defineExpose({
           </div>
         </div>
 
-        <!-- 2. Error State (când lista e complet goală) -->
         <div
           v-else-if="error && renderedMessages.length === 0"
           role="alert"
@@ -1491,7 +1465,6 @@ defineExpose({
           </button>
         </div>
 
-        <!-- 3. Empty State -->
         <div
           v-else-if="renderedMessages.length === 0"
           class="flex-1 flex flex-col items-center justify-center text-center p-6 gap-3"
@@ -1512,9 +1485,7 @@ defineExpose({
           </div>
         </div>
 
-        <!-- 4. Lista de Mesaje + Banner eroare paginare + Sentinel -->
         <template v-else>
-          <!-- Banner compact de eroare (ex. când eșuează load-more pe mesaje vechi) -->
           <div
             v-if="error"
             role="alert"
@@ -1562,7 +1533,6 @@ defineExpose({
             :key="item.key"
             :class="item.showDateSeparator ? 'mt-4 first:mt-0' : item.isGrouped ? 'mt-1' : 'mt-3.5'"
           >
-            <!-- Separator de Dată (doar când eticheta e validă) -->
             <div
               v-if="item.showDateSeparator && item.dateLabel"
               class="flex items-center justify-center my-3"
@@ -1575,10 +1545,9 @@ defineExpose({
               </span>
             </div>
 
-            <!-- Wrapper unic pentru scroll + highlight lens-themed -->
             <div
               :ref="(el) => setMessageRef(item.message.id, el)"
-              class="rounded-2xl px-1.5 py-0.5 transition-all duration-300"
+              class="rounded-2xl px-1.5 py-0.5 transition-all duration-300 motion-reduce:transition-none"
               :class="
                 highlightedMessageId !== null &&
                 String(highlightedMessageId) === String(item.message.id)
@@ -1615,13 +1584,12 @@ defineExpose({
         </template>
       </div>
 
-      <!-- Buton Plutitor "Scroll to bottom" -->
       <transition name="fade-fast">
         <button
           v-if="!isLoading && !isNearBottom && renderedMessages.length > 0"
           type="button"
           @click="scrollToBottom('smooth')"
-          class="absolute bottom-4 right-4 md:right-6 z-20 min-w-[44px] min-h-[44px] md:min-w-[40px] md:min-h-[40px] flex items-center justify-center gap-1.5 px-3 py-2 rounded-full bg-slate-900/95 hover:bg-slate-800 border border-white/15 text-slate-200 shadow-xl transition-all active:scale-95 cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-slate-400"
+          class="absolute bottom-4 right-4 md:right-6 z-20 min-w-[44px] min-h-[44px] md:min-w-[40px] md:min-h-[40px] flex items-center justify-center gap-1.5 px-3 py-2 rounded-full bg-slate-900/95 hover:bg-slate-800 border border-white/15 text-slate-200 shadow-xl transition-all motion-reduce:transition-none motion-reduce:transform-none active:scale-95 cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-slate-400"
           :aria-label="t.scrollToBottomAriaLabel"
         >
           <span
@@ -1636,7 +1604,6 @@ defineExpose({
       </transition>
     </div>
 
-    <!-- INPUT DE CHAT -->
     <ChatInput
       ref="chatInputRef"
       :chat-id="chatId"
@@ -1654,7 +1621,6 @@ defineExpose({
       @typing="emit('typing', $event)"
     />
 
-    <!-- MEDIA LIGHTBOX REUTILIZABIL -->
     <MediaLightbox
       v-model:active-index="lightboxActiveIndex"
       :items="lightboxItems"
@@ -1699,5 +1665,22 @@ defineExpose({
 .slide-down-leave-to {
   opacity: 0;
   transform: translateY(-6px);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .fade-enter-active,
+  .fade-leave-active,
+  .fade-fast-enter-active,
+  .fade-fast-leave-active,
+  .slide-down-enter-active,
+  .slide-down-leave-active {
+    transition: none;
+  }
+  .fade-fast-enter-from,
+  .fade-fast-leave-to,
+  .slide-down-enter-from,
+  .slide-down-leave-to {
+    transform: none;
+  }
 }
 </style>

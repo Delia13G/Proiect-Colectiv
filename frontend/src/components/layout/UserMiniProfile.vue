@@ -1,12 +1,15 @@
-<!-- frontend/src/components/layout/UserMiniProfile.vue -->
 <script setup lang="ts">
 import { ref, computed, watch, nextTick, onMounted, onUnmounted } from 'vue';
 import { ShieldCheck, Settings } from 'lucide-vue-next';
 import { getAvatarInitials, getAvatarTone } from '../../utils/avatar';
 import { getLensTheme } from '../../utils/lensTheme';
+import { getPresenceDotClass } from '../../utils/presence';
 import { sanitizeSafeUrl } from '../../utils/url';
-import type { ConnectionStatus } from '../chat/ChatHeader.vue';
-import type { ChatLens, ChatPresenceStatus } from '../../types/chat';
+import type {
+  ChatConnectionStatus,
+  ChatLens,
+  ChatPresenceStatus,
+} from '../../types/chat';
 
 export type MiniProfileStatus = ChatPresenceStatus | 'idle';
 
@@ -46,7 +49,7 @@ export interface UserMiniProfileProps {
   subtitle?: string;
   verified?: boolean;
   userStatus?: MiniProfileStatus;
-  connectionStatus?: ConnectionStatus;
+  connectionStatus?: ChatConnectionStatus;
   collapsed?: boolean;
   isLoading?: boolean;
   labels?: Partial<UserMiniProfileLabels>;
@@ -93,9 +96,12 @@ const avatarFailed = ref(false);
 let isUnmounted = false;
 
 const syncCachedAvatarError = async () => {
-  if (!safeAvatarUrl.value || avatarFailed.value) return;
+  const expectedUrl = safeAvatarUrl.value;
+  if (!expectedUrl || avatarFailed.value) return;
+
   await nextTick();
-  if (isUnmounted) return;
+  if (isUnmounted || safeAvatarUrl.value !== expectedUrl) return;
+
   const img = avatarImgRef.value;
   if (img && img.complete && img.naturalWidth === 0) {
     avatarFailed.value = true;
@@ -128,23 +134,25 @@ const hasValidAvatar = computed(() => Boolean(safeAvatarUrl.value) && !avatarFai
 const avatarTone = computed(() => getAvatarTone(displayName.value));
 const avatarInitials = computed(() => getAvatarInitials(displayName.value, 2) || '?');
 
-const effectiveStatus = computed<MiniProfileStatus>(() =>
-  props.connectionStatus === 'connected' ? props.userStatus : 'offline'
-);
+const normalizedStatus = computed<ChatPresenceStatus>(() => {
+  if (props.connectionStatus !== 'connected') return 'offline';
+  return props.userStatus === 'idle' ? 'away' : props.userStatus;
+});
 
 const statusMeta = computed<{ dotClass: string; label: string }>(() => {
-  switch (effectiveStatus.value) {
+  const status = normalizedStatus.value;
+  const dotClass = getPresenceDotClass(status, props.connectionStatus === 'connected');
+  switch (status) {
     case 'away':
-    case 'idle':
-      return { dotClass: 'bg-amber-400', label: t.value.statusAway };
+      return { dotClass, label: t.value.statusAway };
     case 'busy':
-      return { dotClass: 'bg-rose-500', label: t.value.statusBusy };
+      return { dotClass, label: t.value.statusBusy };
     case 'dnd':
-      return { dotClass: 'bg-rose-500', label: t.value.statusDnd };
+      return { dotClass, label: t.value.statusDnd };
     case 'offline':
-      return { dotClass: 'bg-slate-500', label: t.value.statusOffline };
+      return { dotClass, label: t.value.statusOffline };
     default:
-      return { dotClass: 'bg-emerald-500', label: t.value.statusOnline };
+      return { dotClass, label: t.value.statusOnline };
   }
 });
 
@@ -160,7 +168,6 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <!-- 1. LOADING SKELETON -->
   <div
     v-if="isLoading"
     aria-busy="true"
@@ -178,7 +185,6 @@ onUnmounted(() => {
     </div>
   </div>
 
-  <!-- 2. VARIANTA COMPACTĂ (Navigation Rail) -->
   <button
     v-else-if="collapsed"
     type="button"
@@ -197,10 +203,10 @@ onUnmounted(() => {
       "
     >
       <img
-        v-if="hasValidAvatar"
+        v-if="hasValidAvatar && safeAvatarUrl"
         ref="avatarImgRef"
-        :key="safeAvatarUrl!"
-        :src="safeAvatarUrl!"
+        :key="safeAvatarUrl"
+        :src="safeAvatarUrl"
         width="40"
         height="40"
         loading="eager"
@@ -215,16 +221,15 @@ onUnmounted(() => {
     </div>
 
     <span
-      class="absolute bottom-0.5 right-0.5 w-3 h-3 border-2 border-slate-950 rounded-full transition-colors duration-200"
+      class="absolute bottom-0.5 right-0.5 w-3 h-3 border-2 border-slate-950 rounded-full transition-colors duration-200 motion-reduce:transition-none"
       :class="statusMeta.dotClass"
       aria-hidden="true"
     />
   </button>
 
-  <!-- 3. VARIANTA COMPLETĂ (Două butoane surori — fără elemente interactive imbricate) -->
   <div
     v-else
-    class="flex items-center gap-1.5 p-2 rounded-2xl border transition-colors duration-200 shrink-0"
+    class="flex items-center gap-1.5 p-2 rounded-2xl border transition-colors duration-200 motion-reduce:transition-none shrink-0"
     :class="theme.wrapper"
   >
     <button
@@ -244,10 +249,10 @@ onUnmounted(() => {
           "
         >
           <img
-            v-if="hasValidAvatar"
+            v-if="hasValidAvatar && safeAvatarUrl"
             ref="avatarImgRef"
-            :key="safeAvatarUrl!"
-            :src="safeAvatarUrl!"
+            :key="safeAvatarUrl"
+            :src="safeAvatarUrl"
             width="44"
             height="44"
             loading="eager"
@@ -262,7 +267,7 @@ onUnmounted(() => {
         </div>
 
         <span
-          class="absolute -bottom-1 -right-1 w-3.5 h-3.5 border-2 border-slate-950 rounded-full transition-colors duration-200"
+          class="absolute -bottom-1 -right-1 w-3.5 h-3.5 border-2 border-slate-950 rounded-full transition-colors duration-200 motion-reduce:transition-none"
           :class="statusMeta.dotClass"
           :title="statusMeta.label"
           aria-hidden="true"
@@ -283,7 +288,7 @@ onUnmounted(() => {
         </div>
 
         <span
-          class="text-xs font-medium truncate transition-colors duration-200"
+          class="text-xs font-medium truncate transition-colors duration-200 motion-reduce:transition-none"
           :class="theme.subtitle"
         >
           {{ displaySubtitle }}
@@ -296,7 +301,7 @@ onUnmounted(() => {
       :aria-label="t.settingsLabel"
       :title="t.settingsLabel"
       @click="emit('open-settings')"
-      class="min-w-[44px] min-h-[44px] md:min-w-[36px] md:min-h-[36px] flex items-center justify-center rounded-xl transition-colors shrink-0 outline-none focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-offset-slate-900 cursor-pointer"
+      class="min-w-[44px] min-h-[44px] md:min-w-[36px] md:min-h-[36px] flex items-center justify-center rounded-xl transition-colors motion-reduce:transition-none shrink-0 outline-none focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-offset-slate-900 cursor-pointer"
       :class="theme.settings"
     >
       <Settings :size="18" aria-hidden="true" />

@@ -1,4 +1,3 @@
-// frontend/src/types/profile.ts
 import type { ChatLens, ChatPresenceStatus } from './chat';
 
 export type ProAvailability =
@@ -115,16 +114,15 @@ export interface ProfileOption<T extends string> {
   readonly description?: string;
 }
 
-// ==========================================
-// LIMITE & CONSTANTE UNICE (Single Source of Truth)
-// ==========================================
 export const PROFILE_LIMITS = {
   MIN_NAME_LENGTH: 2,
   MAX_NAME_LENGTH: 60,
   MIN_USERNAME_LENGTH: 3,
   MAX_USERNAME_LENGTH: 30,
+  MAX_EMAIL_LENGTH: 254,
   MAX_LOCATION_LENGTH: 80,
   MAX_UNIVERSITY_LENGTH: 100,
+  MIN_HEADLINE_LENGTH: 2,
   MAX_HEADLINE_LENGTH: 90,
   MAX_ORGANIZATION_LENGTH: 90,
   MAX_BIO_LENGTH: 300,
@@ -134,7 +132,9 @@ export const PROFILE_LIMITS = {
   MAX_INTERESTS: 12,
   MAX_LINKS: 4,
   MAX_LINK_LABEL_LENGTH: 40,
+  MAX_LINK_URL_LENGTH: 2048,
   MAX_DATE_PHOTOS: 6,
+  MAX_PHOTO_CAPTION_LENGTH: 60,
   MAX_DATE_PROMPTS: 3,
   MAX_PROMPT_QUESTION_LENGTH: 80,
   MAX_PROMPT_ANSWER_LENGTH: 180,

@@ -1,6 +1,6 @@
 <!-- frontend/src/components/profile/ProfileCommonSection.vue -->
 <script setup lang="ts">
-import { ref, computed, watch, nextTick, onMounted, onUnmounted } from 'vue';
+import { ref, computed, watch, nextTick, onMounted, onUnmounted, useId } from 'vue';
 import {
   Camera,
   Trash2,
@@ -18,7 +18,7 @@ import {
 import { getAvatarInitials, getAvatarTone } from '../../utils/avatar';
 import { getLensTheme } from '../../utils/lensTheme';
 import { sanitizeSafeUrl } from '../../utils/url';
-import type { ChatLens, ChatPresenceStatus } from '../../types/chat';
+import type { ChatLens } from '../../types/chat';
 import {
   PRESENCE_STATUS_OPTIONS,
   PROFILE_IMAGE_ACCEPT,
@@ -26,6 +26,13 @@ import {
   type CoreProfile,
   type ProfileValidationErrors,
 } from '../../types/profile';
+import {
+  LENS_FORM_ACCENTS,
+  counterClass,
+  getPresenceStatusMeta,
+  hasFilePayload,
+  scrollIntoViewSafe,
+} from './profileFormHelpers';
 
 export type CoreFieldKey = keyof ProfileValidationErrors['core'];
 
@@ -34,7 +41,6 @@ export interface ProfileCommonSectionProps {
   activeLens?: ChatLens;
   errors?: ProfileValidationErrors['core'];
   avatarError?: string | null;
-  /** Emailul salvat și verificat (opțional — pentru a semnala re-verificarea la editare) */
   verifiedEmail?: string | null;
   isDirty?: boolean;
   disabled?: boolean;
@@ -42,7 +48,6 @@ export interface ProfileCommonSectionProps {
 }
 
 const MAX_EMAIL_LENGTH = 254;
-let instanceSeq = 0;
 
 const props = withDefaults(defineProps<ProfileCommonSectionProps>(), {
   activeLens: 'PRO',
@@ -60,8 +65,8 @@ const emit = defineEmits<{
   'remove-avatar': [];
 }>();
 
-const instanceId = ++instanceSeq;
-const prefix = computed(() => props.idPrefix || `profile-core-${instanceId}`);
+const generatedId = useId();
+const prefix = computed(() => props.idPrefix || `profile-core-${generatedId}`);
 const headingId = computed(() => `${prefix.value}-heading`);
 const presenceName = computed(() => `${prefix.value}-presence`);
 
@@ -69,6 +74,7 @@ const fieldId = (field: CoreFieldKey) => `${prefix.value}-${field}`;
 const errorId = (field: CoreFieldKey) => `${prefix.value}-${field}-err`;
 
 const lensTheme = computed(() => getLensTheme(props.activeLens));
+const accent = computed(() => LENS_FORM_ACCENTS[props.activeLens]);
 
 const fileInputRef = ref<HTMLInputElement | null>(null);
 const uploadBtnRef = ref<HTMLButtonElement | null>(null);
@@ -83,7 +89,10 @@ const universityInputRef = ref<HTMLInputElement | null>(null);
 const avatarFailed = ref(false);
 const isDraggingFile = ref(false);
 let dragDepth = 0;
+let isUsernameComposing = false;
 let isUnmounted = false;
+
+const hasConfiguredAvatar = computed(() => Boolean(props.modelValue.defaultAvatarUrl?.trim()));
 
 const safeAvatarUrl = computed(() =>
   sanitizeSafeUrl(props.modelValue.defaultAvatarUrl, {
@@ -92,35 +101,28 @@ const safeAvatarUrl = computed(() =>
   })
 );
 
-const syncCachedAvatarError = async () => {
-  if (!safeAvatarUrl.value || avatarFailed.value) return;
-  await nextTick();
-  if (isUnmounted) return;
-  const img = avatarImgRef.value;
-  if (img && img.complete && img.naturalWidth === 0) {
-    avatarFailed.value = true;
-  }
-};
+const isAvatarBroken = computed(
+  () => hasConfiguredAvatar.value && (!safeAvatarUrl.value || avatarFailed.value)
+);
 
-watch(safeAvatarUrl, () => {
-  avatarFailed.value = false;
-  syncCachedAvatarError();
-});
-
-const hasConfiguredAvatar = computed(() => Boolean(props.modelValue.defaultAvatarUrl));
 const hasValidAvatar = computed(() => Boolean(safeAvatarUrl.value) && !avatarFailed.value);
+
 const avatarTone = computed(() =>
   getAvatarTone(props.modelValue.fullName || props.modelValue.username)
 );
+
 const avatarInitials = computed(
   () => getAvatarInitials(props.modelValue.fullName || props.modelValue.username, 2) || '?'
 );
 
+const presenceMeta = computed(() => getPresenceStatusMeta(props.modelValue.presenceStatus));
+
 const emailVerificationState = computed<'verified' | 'pending' | 'unverified'>(() => {
-  if (!props.modelValue.emailVerified) return 'unverified';
+  const currentEmail = props.modelValue.email.trim();
+  if (!props.modelValue.emailVerified || !currentEmail) return 'unverified';
   if (
     props.verifiedEmail &&
-    props.modelValue.email.trim().toLowerCase() !== props.verifiedEmail.trim().toLowerCase()
+    currentEmail.toLowerCase() !== props.verifiedEmail.trim().toLowerCase()
   ) {
     return 'pending';
   }
@@ -133,30 +135,52 @@ const activePresenceOption = computed(
     PRESENCE_STATUS_OPTIONS[0]
 );
 
-const counterClass = (length: number, max: number): string => {
-  if (length >= max) return 'text-amber-400';
-  if (length >= Math.floor(max * 0.9)) return 'text-amber-300/80';
-  return 'text-slate-500';
+const syncCachedAvatarError = async () => {
+  const expectedUrl = safeAvatarUrl.value;
+  if (!expectedUrl || avatarFailed.value) return;
+
+  await nextTick();
+  if (isUnmounted || safeAvatarUrl.value !== expectedUrl) return;
+
+  const img = avatarImgRef.value;
+  if (img && img.complete && img.naturalWidth === 0) {
+    avatarFailed.value = true;
+  }
 };
 
+watch(safeAvatarUrl, () => {
+  avatarFailed.value = false;
+  syncCachedAvatarError();
+});
+
+watch(
+  () => props.disabled,
+  (isDisabled) => {
+    if (isDisabled) {
+      dragDepth = 0;
+      isDraggingFile.value = false;
+    }
+  }
+);
+
 const patchCore = <K extends keyof CoreProfile>(key: K, value: CoreProfile[K]) => {
+  if (props.disabled) return;
   emit('update:modelValue', {
     ...props.modelValue,
     [key]: value,
   });
 };
 
-const handleUsernameInput = (event: Event) => {
-  const input = event.target as HTMLInputElement;
+const sanitizeUsername = (str: string) => str.replace(/\s+/g, '').replace(/^@+/, '');
+
+const syncUsernameInput = (input: HTMLInputElement) => {
+  if (props.disabled) return;
   const raw = input.value;
   const caret = input.selectionStart ?? raw.length;
+  const cleaned = sanitizeUsername(raw);
 
-  const sanitize = (str: string) => str.replace(/^@+/, '').replace(/\s+/g, '');
-  const cleaned = sanitize(raw);
-
-  // Sincronizează imediat DOM-ul chiar dacă valoarea curățată coincide cu prop-ul curent
   if (cleaned !== raw) {
-    const cleanedBeforeCaret = sanitize(raw.slice(0, caret));
+    const cleanedBeforeCaret = sanitizeUsername(raw.slice(0, caret));
     input.value = cleaned;
     const nextCaret = Math.min(cleanedBeforeCaret.length, cleaned.length);
     input.setSelectionRange(nextCaret, nextCaret);
@@ -165,6 +189,21 @@ const handleUsernameInput = (event: Event) => {
   if (cleaned !== props.modelValue.username) {
     patchCore('username', cleaned);
   }
+};
+
+const handleUsernameInput = (event: Event) => {
+  const inputEvent = event as InputEvent;
+  if (isUsernameComposing || inputEvent.isComposing) return;
+  syncUsernameInput(event.target as HTMLInputElement);
+};
+
+const handleUsernameCompositionStart = () => {
+  isUsernameComposing = true;
+};
+
+const handleUsernameCompositionEnd = (event: Event) => {
+  isUsernameComposing = false;
+  syncUsernameInput(event.target as HTMLInputElement);
 };
 
 const openFilePicker = () => {
@@ -188,9 +227,6 @@ const handleRemoveAvatar = () => {
   });
 };
 
-const hasFilePayload = (event: DragEvent): boolean =>
-  Boolean(event.dataTransfer && Array.from(event.dataTransfer.types).includes('Files'));
-
 const handleDragEnter = (event: DragEvent) => {
   if (props.disabled || !hasFilePayload(event)) return;
   dragDepth++;
@@ -198,9 +234,9 @@ const handleDragEnter = (event: DragEvent) => {
 };
 
 const handleDragOver = (event: DragEvent) => {
-  if (props.disabled || !hasFilePayload(event)) return;
+  if (!hasFilePayload(event)) return;
   if (event.dataTransfer) {
-    event.dataTransfer.dropEffect = 'copy';
+    event.dataTransfer.dropEffect = props.disabled ? 'none' : 'copy';
   }
 };
 
@@ -225,20 +261,6 @@ const handleDrop = (event: DragEvent) => {
   }
 };
 
-const statusDotClass = (status: ChatPresenceStatus): string => {
-  switch (status) {
-    case 'online':
-      return 'bg-emerald-500';
-    case 'away':
-      return 'bg-amber-400';
-    case 'busy':
-    case 'dnd':
-      return 'bg-rose-500';
-    default:
-      return 'bg-slate-500';
-  }
-};
-
 const focusField = (field: CoreFieldKey): boolean => {
   const map: Record<CoreFieldKey, HTMLInputElement | null> = {
     fullName: fullNameInputRef.value,
@@ -250,7 +272,7 @@ const focusField = (field: CoreFieldKey): boolean => {
   const el = map[field];
   if (!el) return false;
   el.focus();
-  el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  scrollIntoViewSafe(el);
   return true;
 };
 
@@ -284,7 +306,6 @@ onUnmounted(() => {
     :aria-labelledby="headingId"
     class="rounded-2xl bg-slate-900/70 backdrop-blur-xl border border-white/10 p-5 sm:p-6 shadow-xl space-y-6"
   >
-    <!-- Header Secțiune Comună -->
     <div class="flex flex-wrap items-start justify-between gap-3 pb-4 border-b border-white/10">
       <div class="flex items-center gap-3 min-w-0">
         <div
@@ -311,7 +332,6 @@ onUnmounted(() => {
       </div>
     </div>
 
-    <!-- Default Avatar Row (Click + Drag & Drop) -->
     <div
       @dragenter.prevent="handleDragEnter"
       @dragover.prevent="handleDragOver"
@@ -339,10 +359,10 @@ onUnmounted(() => {
           ]"
         >
           <img
-            v-if="hasValidAvatar"
+            v-if="hasValidAvatar && safeAvatarUrl"
             ref="avatarImgRef"
-            :key="safeAvatarUrl!"
-            :src="safeAvatarUrl!"
+            :key="safeAvatarUrl"
+            :src="safeAvatarUrl"
             width="80"
             height="80"
             loading="eager"
@@ -355,7 +375,6 @@ onUnmounted(() => {
           />
           <span v-else aria-hidden="true">{{ avatarInitials }}</span>
 
-          <!-- Hover / Drag overlay -->
           <span
             aria-hidden="true"
             class="absolute inset-0 bg-slate-950/60 flex items-center justify-center text-white transition-opacity duration-150 motion-reduce:transition-none"
@@ -367,10 +386,12 @@ onUnmounted(() => {
         </button>
 
         <span
-          class="pointer-events-none absolute -bottom-1 -right-1 w-4 h-4 rounded-full border-2 border-slate-900 transition-colors"
-          :class="statusDotClass(modelValue.presenceStatus)"
+          class="absolute -bottom-1 -right-1 w-4 h-4 rounded-full border-2 border-slate-900 transition-colors motion-reduce:transition-none"
+          :class="presenceMeta.dotClass"
+          :title="presenceMeta.label"
           aria-hidden="true"
         />
+        <span class="sr-only">Presence status: {{ presenceMeta.label }}</span>
       </div>
 
       <div class="flex-1 min-w-0 space-y-2">
@@ -423,7 +444,7 @@ onUnmounted(() => {
           <span>{{ avatarError }}</span>
         </p>
         <p
-          v-else-if="hasConfiguredAvatar && avatarFailed"
+          v-else-if="isAvatarBroken"
           role="status"
           class="flex items-center gap-1.5 text-[11px] text-amber-300"
         >
@@ -433,9 +454,7 @@ onUnmounted(() => {
       </div>
     </div>
 
-    <!-- Câmpuri de Identitate -->
     <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
-      <!-- Full Name -->
       <div class="space-y-1.5">
         <div class="flex items-center justify-between gap-2">
           <label :for="fieldId('fullName')" class="text-xs font-semibold text-slate-200">
@@ -486,7 +505,6 @@ onUnmounted(() => {
         </p>
       </div>
 
-      <!-- Username -->
       <div class="space-y-1.5">
         <div class="flex items-center justify-between gap-2">
           <label :for="fieldId('username')" class="text-xs font-semibold text-slate-200">
@@ -521,6 +539,8 @@ onUnmounted(() => {
             :aria-describedby="errors.username ? errorId('username') : undefined"
             placeholder="your.handle"
             @input="handleUsernameInput"
+            @compositionstart="handleUsernameCompositionStart"
+            @compositionend="handleUsernameCompositionEnd"
             class="w-full rounded-xl bg-slate-950/70 border py-2.5 pl-10 pr-3.5 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:ring-2 transition-colors disabled:opacity-50"
             :class="
               errors.username
@@ -540,7 +560,6 @@ onUnmounted(() => {
         </p>
       </div>
 
-      <!-- Email (cu status dinamic de verificare) -->
       <div class="space-y-1.5">
         <div class="flex items-center justify-between gap-2">
           <label :for="fieldId('email')" class="text-xs font-semibold text-slate-200">
@@ -570,10 +589,11 @@ onUnmounted(() => {
           <input
             :id="fieldId('email')"
             ref="emailInputRef"
-            type="email"
+            type="text"
             inputmode="email"
             autocomplete="email"
             autocapitalize="none"
+            autocorrect="off"
             spellcheck="false"
             aria-required="true"
             :maxlength="MAX_EMAIL_LENGTH"
@@ -602,7 +622,6 @@ onUnmounted(() => {
         </p>
       </div>
 
-      <!-- Location -->
       <div class="space-y-1.5">
         <div class="flex items-center justify-between gap-2">
           <label :for="fieldId('location')" class="text-xs font-semibold text-slate-200">
@@ -652,7 +671,6 @@ onUnmounted(() => {
         </p>
       </div>
 
-      <!-- University / Faculty (Full Width) -->
       <div class="space-y-1.5 sm:col-span-2">
         <div class="flex items-center justify-between gap-2">
           <label :for="fieldId('university')" class="text-xs font-semibold text-slate-200">
@@ -703,7 +721,6 @@ onUnmounted(() => {
       </div>
     </div>
 
-    <!-- Global Presence Status (Native Radio Group + descriere live) -->
     <fieldset class="space-y-2.5" :disabled="disabled">
       <legend class="text-xs font-semibold text-slate-200">Global presence status</legend>
       <div class="flex flex-wrap gap-2">
@@ -711,13 +728,13 @@ onUnmounted(() => {
           v-for="option in PRESENCE_STATUS_OPTIONS"
           :key="option.value"
           :title="option.description"
-          class="relative inline-flex items-center gap-2 px-3 py-2 rounded-xl border text-xs font-medium transition-colors cursor-pointer select-none focus-within:ring-2"
+          class="relative inline-flex items-center gap-2 px-3 py-2 rounded-xl border text-xs font-medium transition-colors select-none"
           :class="[
-            lensTheme.ring,
+            accent.radioFocusRing,
             modelValue.presenceStatus === option.value
               ? 'bg-slate-800 border-white/25 text-white shadow-sm'
               : 'bg-slate-950/50 border-white/10 text-slate-400 hover:text-slate-200 hover:bg-slate-800/50',
-            disabled ? 'opacity-50 cursor-not-allowed' : '',
+            disabled ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer',
           ]"
         >
           <input
@@ -730,7 +747,7 @@ onUnmounted(() => {
           />
           <span
             class="w-2.5 h-2.5 rounded-full shrink-0"
-            :class="statusDotClass(option.value)"
+            :class="getPresenceStatusMeta(option.value).dotClass"
             aria-hidden="true"
           />
           <span>{{ option.label }}</span>

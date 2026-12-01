@@ -1,6 +1,5 @@
-<!-- src/components/chat/GroupChatHeader.vue -->
 <script setup lang="ts">
-import { computed, ref, watch, nextTick, onMounted } from 'vue';
+import { computed, ref, watch, nextTick, onMounted, onUnmounted } from 'vue';
 import { Users } from 'lucide-vue-next';
 import ChatHeader, {
   type BackButtonVisibility,
@@ -13,6 +12,7 @@ import ChatHeader, {
 } from './ChatHeader.vue';
 import AppTooltip from '../ui/AppTooltip.vue';
 import { getAvatarInitials, getAvatarTone } from '../../utils/avatar';
+import { sanitizeSafeUrl } from '../../utils/url';
 import type { ChatTheme } from '../../types/chat';
 
 export interface GroupAvatarMember {
@@ -21,7 +21,6 @@ export interface GroupAvatarMember {
   avatarUrl?: string | null;
 }
 
-/** Date de prezentare pentru un grup — decuplate de modelul complet din store/backend */
 export interface GroupHeaderSubject {
   id: string;
   name?: string | null;
@@ -106,7 +105,6 @@ const emit = defineEmits<{
   options: [];
 }>();
 
-// Focus management combinat (ChatHeader + butonul Members)
 const chatHeaderRef = ref<InstanceType<typeof ChatHeader> | null>(null);
 const membersBtnRef = ref<HTMLButtonElement | null>(null);
 
@@ -123,7 +121,6 @@ const gt = computed<GroupChatHeaderLabels>(() => ({
   ...props.groupLabels,
 }));
 
-// Protecție împotriva locale-urilor invalide (ex. "ro_RO" sau "")
 const numberFormatter = computed(() => {
   try {
     return new Intl.NumberFormat(props.locale || undefined);
@@ -139,18 +136,16 @@ const sanitizeCount = (value: number | undefined): number | null => {
   return value > 0 ? Math.floor(value) : 0;
 };
 
-const getNormalizedAvatarUrl = (url?: string | null): string | null => {
-  const trimmed = url?.trim();
-  return trimmed ? trimmed : null;
-};
+const getSafeAvatarUrl = (url?: string | null): string | null =>
+  sanitizeSafeUrl(url, { allowBlob: true, allowRelative: true });
 
 const getAvatarKey = (member: GroupAvatarMember) =>
-  `${member.id}:${getNormalizedAvatarUrl(member.avatarUrl) ?? ''}`;
+  `${String(member.id)}:${getSafeAvatarUrl(member.avatarUrl) ?? ''}`;
 
-// Evidență încărcare + erori per (member.id + avatarUrl), cu sincronizare cache
 const loadedAvatarKeys = ref<Set<string>>(new Set());
 const failedAvatarKeys = ref<Set<string>>(new Set());
 const stackedImgRefs = new Map<string, HTMLImageElement>();
+let isUnmounted = false;
 
 const setStackedImgRef = (key: string, el: unknown) => {
   if (el instanceof HTMLImageElement) {
@@ -176,6 +171,7 @@ const markAvatarFailed = (key: string) => {
 
 const syncCachedStackedImages = async () => {
   await nextTick();
+  if (isUnmounted) return;
   for (const [key, img] of stackedImgRefs.entries()) {
     if (!img.complete) continue;
     if (img.naturalWidth > 0) {
@@ -187,22 +183,22 @@ const syncCachedStackedImages = async () => {
 };
 
 const hasValidMemberAvatar = (member: GroupAvatarMember) => {
-  const url = getNormalizedAvatarUrl(member.avatarUrl);
+  const url = getSafeAvatarUrl(member.avatarUrl);
   return Boolean(url) && !failedAvatarKeys.value.has(getAvatarKey(member));
 };
 
 const isMemberAvatarLoaded = (member: GroupAvatarMember) =>
   loadedAvatarKeys.value.has(getAvatarKey(member));
 
-// Deduplicare după member.id pentru a preveni duplicate keys și numărare falsă din WebSocket
 const uniqueMembers = computed<GroupAvatarMember[]>(() => {
   const list = props.group?.members ?? [];
   const seen = new Set<string>();
   const result: GroupAvatarMember[] = [];
 
   for (const member of list) {
-    if (!member.id || seen.has(member.id)) continue;
-    seen.add(member.id);
+    const id = String(member.id ?? '').trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
     result.push(member);
   }
 
@@ -210,10 +206,30 @@ const uniqueMembers = computed<GroupAvatarMember[]>(() => {
 });
 
 const stackedMembers = computed(() => uniqueMembers.value.slice(0, 3));
-const groupAvatarUrl = computed(() => getNormalizedAvatarUrl(props.group?.avatarUrl));
+const groupAvatarUrl = computed(() => getSafeAvatarUrl(props.group?.avatarUrl));
 const useStackedAvatars = computed(
   () => !groupAvatarUrl.value && stackedMembers.value.length >= 2
 );
+
+const pruneAvatarTrackingSets = () => {
+  const activeKeys = new Set(stackedMembers.value.map(getAvatarKey));
+
+  const prune = (source: Set<string>): Set<string> | null => {
+    let changed = false;
+    const next = new Set<string>();
+    for (const key of source) {
+      if (activeKeys.has(key)) next.add(key);
+      else changed = true;
+    }
+    return changed ? next : null;
+  };
+
+  const prunedLoaded = prune(loadedAvatarKeys.value);
+  if (prunedLoaded) loadedAvatarKeys.value = prunedLoaded;
+
+  const prunedFailed = prune(failedAvatarKeys.value);
+  if (prunedFailed) failedAvatarKeys.value = prunedFailed;
+};
 
 watch(
   () => props.group?.id,
@@ -237,6 +253,7 @@ watch(
 watch(
   () => stackedMembers.value.map(getAvatarKey).join('|'),
   () => {
+    pruneAvatarTrackingSets();
     syncCachedStackedImages();
   }
 );
@@ -245,7 +262,11 @@ onMounted(() => {
   syncCachedStackedImages();
 });
 
-// Poziționare diagonală pentru 2 membri, triunghi echilibrat pentru 3 membri
+onUnmounted(() => {
+  isUnmounted = true;
+  stackedImgRefs.clear();
+});
+
 const getStackItemClass = (index: number) => {
   if (stackedMembers.value.length === 2) {
     return index === 0 ? 'w-7 h-7 top-0 left-0 z-20' : 'w-7 h-7 bottom-0 right-0 z-10';
@@ -260,7 +281,6 @@ const getStackItemClass = (index: number) => {
   }
 };
 
-// Titlu cu fallback pe numele membrilor pentru grupuri fără nume custom
 const resolvedGroupTitle = computed(() => {
   const explicitName = props.group?.name?.trim();
   if (explicitName) return explicitName;
@@ -273,7 +293,6 @@ const resolvedGroupTitle = computed(() => {
   return memberNames.length > 0 ? memberNames.join(', ') : gt.value.unnamedGroup;
 });
 
-// Distinge explicit între necunoscut (null) și 0 membri
 const safeMembersCount = computed<number | null>(() => {
   if (!props.group) return null;
   const explicit = sanitizeCount(props.group.membersCount);
@@ -386,7 +405,6 @@ const mergedLabels = computed<ChatHeaderLabelOverrides>(() => ({
     @video-call="emit('videoCall')"
     @options="emit('options')"
   >
-    <!-- Avatare suprapuse (inițiale vizibile până la @load, fără cerc gol pe rețele lente) -->
     <template v-if="$slots.avatar || useStackedAvatars" #avatar>
       <slot name="avatar">
         <span class="relative block w-10 h-10 shrink-0" aria-hidden="true">
@@ -408,14 +426,14 @@ const mergedLabels = computed<ChatHeaderLabelOverrides>(() => ({
               v-if="hasValidMemberAvatar(member)"
               :key="getAvatarKey(member)"
               :ref="(el) => setStackedImgRef(getAvatarKey(member), el)"
-              :src="getNormalizedAvatarUrl(member.avatarUrl) ?? ''"
+              :src="getSafeAvatarUrl(member.avatarUrl) ?? ''"
               referrerpolicy="no-referrer"
               @load="markAvatarLoaded(getAvatarKey(member))"
               @error="markAvatarFailed(getAvatarKey(member))"
               alt=""
               decoding="async"
               draggable="false"
-              class="relative w-full h-full object-cover transition-opacity duration-200"
+              class="relative w-full h-full object-cover transition-opacity duration-200 motion-reduce:transition-none"
               :class="isMemberAvatarLoaded(member) ? 'opacity-100' : 'opacity-0'"
             />
           </span>
@@ -428,7 +446,6 @@ const mergedLabels = computed<ChatHeaderLabelOverrides>(() => ({
     </template>
 
     <template v-if="showMembersButton || $slots.actions" #actions>
-      <!-- Pe < sm lista de membri se accesează din meniul MoreOptions sau click pe header -->
       <AppTooltip
         v-if="showMembersButton"
         class="hidden sm:block"
@@ -442,7 +459,7 @@ const mergedLabels = computed<ChatHeaderLabelOverrides>(() => ({
           @click="emit('openMembers')"
           :aria-expanded="Boolean(membersPanel?.isOpen)"
           :aria-controls="membersPanel?.controlsId || undefined"
-          class="flex min-w-[44px] min-h-[44px] md:min-w-[40px] md:min-h-[40px] rounded-xl active:scale-95 transition-all outline-none focus-visible:ring-2 focus-visible:ring-slate-500 justify-center items-center cursor-pointer"
+          class="flex min-w-[44px] min-h-[44px] md:min-w-[40px] md:min-h-[40px] rounded-xl active:scale-95 transition-all motion-reduce:transition-none motion-reduce:transform-none outline-none focus-visible:ring-2 focus-visible:ring-slate-500 justify-center items-center cursor-pointer"
           :class="
             membersPanel?.isOpen
               ? 'bg-slate-800 text-white'

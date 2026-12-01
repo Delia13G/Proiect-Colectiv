@@ -1,9 +1,10 @@
-<!-- frontend/src/App.vue -->
 <script setup lang="ts">
-import { computed } from 'vue';
+import { computed, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import TopNavBar from './components/layout/TopNavBar.vue';
 import NavigationSidebar from './components/layout/NavigationSidebar.vue';
+import { useChatDrafts } from './composables/useChatDrafts';
+import { resetApiAuth } from './services/api';
 import { useChatStore } from './stores/useChatStore';
 import { useProfileStore } from './stores/useProfileStore';
 import { getChatRouteNameForLens, normalizeLens } from './utils/lensTheme';
@@ -13,11 +14,19 @@ const route = useRoute();
 const router = useRouter();
 const chatStore = useChatStore();
 const profileStore = useProfileStore();
+const { clearAllDrafts, setDraftUserScope } = useChatDrafts();
+
+watch(
+  () => chatStore.currentUserId,
+  (userId) => {
+    setDraftUserScope(userId);
+  },
+  { immediate: true }
+);
 
 const hideLayout = computed(() => route.meta.hideLayout === true);
 const isCompactLayout = computed(() => route.meta.compactSidebar === true);
 
-// Prioritate: route.meta.lens -> ?lens=... (ex. pe /profile) -> fallback pe path
 const activeLens = computed<ChatLens>(() => {
   if (route.meta.lens) return normalizeLens(route.meta.lens);
 
@@ -43,7 +52,6 @@ const effectiveTopNavAvatar = computed(() =>
   profileStore.getEffectiveAvatarForLens(activeLens.value)
 );
 
-// Trimite activeLens doar view-urilor de workspace (evită atribute DOM reziduale pe login/profile)
 const viewComponentProps = computed(() =>
   hideLayout.value || route.name === 'profile'
     ? {}
@@ -52,35 +60,47 @@ const viewComponentProps = computed(() =>
 
 const handleOpenProfile = () => {
   if (route.name === 'profile') return;
-  router.push({
+  void router.push({
     name: 'profile',
     query: { lens: activeLens.value },
   });
 };
 
 const handleOpenSettings = () => {
-  // TODO: Înlocuiește cu ruta dedicată /settings când este implementată
   handleOpenProfile();
 };
 
 const handleLogout = () => {
-  chatStore.endActiveCall();
-  router.push({ name: 'login' });
+  chatStore.cleanupResources();
+  profileStore.clearAllBlobUrls();
+  clearAllDrafts();
+  resetApiAuth();
+  void router.push({ name: 'login' });
 };
 
-// Deschide secțiunea Likes You sau revine la Discovery la al doilea click
 const handleOpenLikes = () => {
   if (route.name === 'dating' && route.query.view === 'likes') {
-    router.push({ name: 'dating' });
+    void router.push({ name: 'dating' });
   } else {
-    router.push({ name: 'dating', query: { view: 'likes' } });
+    void router.push({ name: 'dating', query: { view: 'likes' } });
   }
 };
 
-// Deschide chat-ul selectat din sidebar în Split-View pe lentila activă
+const handleOpenAllGroups = () => {
+  if (route.name === 'social-groups' && !route.query.group) return;
+  void router.push({ name: 'social-groups' });
+};
+
+const handleOpenGroup = (groupId: number) => {
+  void router.push({
+    name: 'social-groups',
+    query: { group: String(groupId) },
+  });
+};
+
 const handleOpenChat = (chatId: number, lens: ChatLens) => {
   const normalizedLens = normalizeLens(lens);
-  router.push({
+  void router.push({
     name: getChatRouteNameForLens(normalizedLens),
     params: { id: String(chatId) },
   });
@@ -89,10 +109,16 @@ const handleOpenChat = (chatId: number, lens: ChatLens) => {
 
 <template>
   <div
-    class="flex flex-col h-screen h-[100dvh] w-full bg-slate-950 text-white overflow-hidden"
+    class="flex flex-col h-screen supports-[height:100dvh]:h-[100dvh] w-full bg-slate-950 text-white overflow-hidden"
     :class="selectionClass"
   >
-    <!-- TOPBAR PE TOATĂ LĂȚIMEA ECRANULUI -->
+    <a
+      href="#main-content"
+      class="sr-only focus:not-sr-only focus:fixed focus:top-3 focus:left-3 focus:z-[250] focus:px-4 focus:py-2 focus:rounded-xl focus:bg-slate-900 focus:text-white focus:text-xs focus:font-semibold focus:border focus:border-white/20 focus:shadow-xl focus:outline-none focus:ring-2 focus:ring-indigo-400"
+    >
+      Skip to main content
+    </a>
+
     <TopNavBar
       v-if="!hideLayout"
       class="w-full shrink-0"
@@ -104,7 +130,6 @@ const handleOpenChat = (chatId: number, lens: ChatLens) => {
       @logout="handleLogout"
     />
 
-    <!-- CORPUL APLICAȚIEI (SUB TOPBAR): SIDEBAR + CONȚINUT PRINCIPAL -->
     <div class="flex-1 flex min-h-0 w-full overflow-hidden">
       <NavigationSidebar
         v-if="!hideLayout"
@@ -113,11 +138,15 @@ const handleOpenChat = (chatId: number, lens: ChatLens) => {
         @open-profile="handleOpenProfile"
         @open-settings="handleOpenSettings"
         @open-likes="handleOpenLikes"
+        @open-all-groups="handleOpenAllGroups"
+        @open-group="handleOpenGroup"
         @open-chat="handleOpenChat"
       />
 
       <main
-        class="flex-1 min-w-0 h-full relative bg-slate-950"
+        id="main-content"
+        tabindex="-1"
+        class="flex-1 min-w-0 h-full relative bg-slate-950 outline-none"
         :class="isCompactLayout ? 'overflow-hidden' : 'overflow-y-auto'"
       >
         <router-view v-slot="{ Component }">

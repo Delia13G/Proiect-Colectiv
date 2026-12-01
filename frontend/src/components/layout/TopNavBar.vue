@@ -7,6 +7,7 @@ import {
   onUnmounted,
   nextTick,
   watch,
+  useId,
   type Component,
 } from 'vue';
 import { useRouter, useRoute } from 'vue-router';
@@ -25,11 +26,9 @@ import { sanitizeSafeUrl } from '../../utils/url';
 import type { ChatLens } from '../../types/chat';
 
 export interface TopNavBarProps {
-  /** Override opțional peste datele din store (pregătit pentru AuthStore) */
   userName?: string;
   userEmail?: string;
   userAvatarUrl?: string | null;
-  /** Notificări suplimentare non-chat per lentilă (se adună cu mesajele necitite) */
   extraNotifications?: Partial<Record<ChatLens, number>>;
 }
 
@@ -50,12 +49,9 @@ const router = useRouter();
 const route = useRoute();
 const chatStore = useChatStore();
 
-const dropdownMenuId = 'top-nav-profile-menu';
+const dropdownMenuId = `top-nav-profile-menu-${useId()}`;
 let isUnmounted = false;
 
-// ==========================================
-// 1. LENTILA ACTIVĂ (Strict tipizată din route.meta.lens cu fallback pe path)
-// ==========================================
 const activeLens = computed<ChatLens>(() => {
   if (route.meta.lens) return normalizeLens(route.meta.lens);
   if (route.path.startsWith('/social')) return 'SOCIAL';
@@ -69,9 +65,6 @@ const isActiveMobileChat = computed(() => {
   return typeof rawId === 'string' && rawId.trim().length > 0;
 });
 
-// ==========================================
-// 2. CONFIGURARE LENTILE (Record non-nullable, clase statice Tailwind)
-// ==========================================
 interface LensNavConfig {
   id: ChatLens;
   label: string;
@@ -138,11 +131,16 @@ const lenses = computed(() =>
     const cfg = LENS_CONFIG[id];
     const notifications = getLensBadgeCount(id);
     const hasCall = chatStore.activeCall?.lens === id;
+    const parts = [`${cfg.label} workspace`];
+    if (notifications > 0) parts.push(`${notifications} unread`);
+    if (hasCall) parts.push('call in progress');
+
     return {
       ...cfg,
       notifications,
       formattedNotifications: formatBadgeCount(notifications),
       hasCall,
+      ariaLabel: parts.join(' · '),
     };
   })
 );
@@ -153,36 +151,37 @@ const getLensAriaLabel = (lens: {
   hasCall: boolean;
 }): string => {
   const parts = [`${lens.label} workspace`];
-  if (lens.notifications > 0) parts.push(`${lens.notifications} unread`);
-  if (lens.hasCall) parts.push('call in progress');
+
+  if (lens.notifications > 0) {
+    parts.push(`${lens.notifications} unread`);
+  }
+
+  if (lens.hasCall) {
+    parts.push('call in progress');
+  }
+
   return parts.join(' · ');
 };
 
-// ==========================================
-// 3. NAVIGARE LENTILE (Instant, prin named routes)
-// ==========================================
 const switchLens = (lensId: ChatLens) => {
   const targetRoute = LENS_CONFIG[lensId].routeName;
   if (activeLens.value === lensId && route.name === targetRoute) return;
-  router.push({ name: targetRoute });
+  void router.push({ name: targetRoute });
 };
 
 const handleLogoClick = () => {
   const targetRoute = activeConfig.value.routeName;
   if (route.name === targetRoute) return;
-  router.push({ name: targetRoute });
+  void router.push({ name: targetRoute });
 };
 
-// ==========================================
-// 4. DATE PROFIL & FALLBACK AVATAR
-// ==========================================
 const displayName = computed(
   () => props.userName?.trim() || chatStore.currentUserName.trim() || 'User'
 );
 
 const displaySecondaryText = computed(() => {
   if (props.userEmail?.trim()) return props.userEmail.trim();
-  const handle = chatStore.currentUsername.trim().replace(/^@/, '');
+  const handle = chatStore.currentUsername.trim().replace(/^@+/, '');
   return handle ? `@${handle}` : '';
 });
 
@@ -198,9 +197,12 @@ const avatarImgRef = ref<HTMLImageElement | null>(null);
 const avatarFailed = ref(false);
 
 const syncCachedAvatarError = async () => {
-  if (!safeAvatarUrl.value || avatarFailed.value) return;
+  const expectedUrl = safeAvatarUrl.value;
+  if (!expectedUrl || avatarFailed.value) return;
+
   await nextTick();
-  if (isUnmounted) return;
+  if (isUnmounted || safeAvatarUrl.value !== expectedUrl) return;
+
   const img = avatarImgRef.value;
   if (img && img.complete && img.naturalWidth === 0) {
     avatarFailed.value = true;
@@ -226,9 +228,6 @@ const hasValidAvatar = computed(() => Boolean(safeAvatarUrl.value) && !avatarFai
 const avatarTone = computed(() => getAvatarTone(displayName.value));
 const avatarInitials = computed(() => getAvatarInitials(displayName.value, 2) || '?');
 
-// ==========================================
-// 5. DROPDOWN PROFIL (Listeneri dinamici, Keyboard A11y & Focus Restore)
-// ==========================================
 const isDropdownOpen = ref(false);
 const profileContainerRef = ref<HTMLElement | null>(null);
 const profileTriggerRef = ref<HTMLButtonElement | null>(null);
@@ -265,9 +264,17 @@ const handleOutsidePointerDown = (event: PointerEvent) => {
 };
 
 const handleDropdownKeyDown = (event: KeyboardEvent) => {
-  if (event.defaultPrevented || !isDropdownOpen.value) return;
+  if (
+    event.defaultPrevented ||
+    !isDropdownOpen.value ||
+    event.isComposing ||
+    event.key === 'Process'
+  ) {
+    return;
+  }
 
   if (event.key === 'Escape') {
+    if (event.repeat) return;
     event.preventDefault();
     event.stopPropagation();
     closeDropdown(true);
@@ -278,6 +285,8 @@ const handleDropdownKeyDown = (event: KeyboardEvent) => {
     closeDropdown(false);
     return;
   }
+
+  if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
 
   const items = Array.from(
     dropdownMenuRef.value?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]') ?? []
@@ -323,20 +332,48 @@ const triggerMenuAction = (action: 'open-profile' | 'open-settings' | 'logout') 
   else emit('logout');
 };
 
-// ==========================================
-// 6. SLIDING PILL GPU-ACCELERATED (Fără fly-in din 0,0 la mobil -> desktop)
-// ==========================================
 const desktopNavRef = ref<HTMLElement | null>(null);
 const desktopBtnRefs = new Map<ChatLens, HTMLButtonElement>();
 const isPillTransitionEnabled = ref(false);
 const pillMetrics = ref({ x: 0, y: 0, width: 0, height: 0, visible: false });
 
-let pillEnableRafId: number | null = null;
+let lastMeasuredLens: ChatLens | null = null;
+let measureRafId: number | null = null;
+let enableTransitionRafA: number | null = null;
+let enableTransitionRafB: number | null = null;
 let navResizeObserver: ResizeObserver | null = null;
+let usingWindowResize = false;
 
 const setDesktopBtnRef = (lensId: ChatLens, el: unknown) => {
   if (el instanceof HTMLButtonElement) desktopBtnRefs.set(lensId, el);
   else desktopBtnRefs.delete(lensId);
+};
+
+const cancelTransitionEnable = () => {
+  if (typeof window === 'undefined') return;
+  if (enableTransitionRafA !== null) {
+    window.cancelAnimationFrame(enableTransitionRafA);
+    enableTransitionRafA = null;
+  }
+  if (enableTransitionRafB !== null) {
+    window.cancelAnimationFrame(enableTransitionRafB);
+    enableTransitionRafB = null;
+  }
+};
+
+const enableTransitionAfterCommit = () => {
+  if (typeof window === 'undefined') return;
+  cancelTransitionEnable();
+  enableTransitionRafA = window.requestAnimationFrame(() => {
+    enableTransitionRafA = null;
+    if (isUnmounted) return;
+    enableTransitionRafB = window.requestAnimationFrame(() => {
+      enableTransitionRafB = null;
+      if (!isUnmounted && pillMetrics.value.visible) {
+        isPillTransitionEnabled.value = true;
+      }
+    });
+  });
 };
 
 const pillStyle = computed(() => ({
@@ -346,46 +383,82 @@ const pillStyle = computed(() => ({
   opacity: pillMetrics.value.visible ? 1 : 0,
 }));
 
-const updatePillPosition = async () => {
-  await nextTick();
+const measurePillNow = () => {
   if (isUnmounted) return;
 
-  const btn = desktopBtnRefs.get(activeLens.value);
+  const currentLens = activeLens.value;
+  const btn = desktopBtnRefs.get(currentLens);
   if (!btn || btn.offsetWidth === 0 || btn.offsetHeight === 0) {
+    cancelTransitionEnable();
     isPillTransitionEnabled.value = false;
-    pillMetrics.value = { ...pillMetrics.value, visible: false };
+    lastMeasuredLens = null;
+    if (pillMetrics.value.visible) {
+      pillMetrics.value = { ...pillMetrics.value, visible: false };
+    }
     return;
   }
 
-  const wasVisible = pillMetrics.value.visible;
-  if (!wasVisible) {
+  const nextX = btn.offsetLeft;
+  const nextY = btn.offsetTop;
+  const nextWidth = btn.offsetWidth;
+  const nextHeight = btn.offsetHeight;
+  const prev = pillMetrics.value;
+  const lensChanged = lastMeasuredLens !== null && lastMeasuredLens !== currentLens;
+
+  const unchanged =
+    prev.visible &&
+    prev.x === nextX &&
+    prev.y === nextY &&
+    prev.width === nextWidth &&
+    prev.height === nextHeight;
+
+  lastMeasuredLens = currentLens;
+
+  if (unchanged) return;
+
+  const shouldAnimate = lensChanged && prev.visible;
+  if (!shouldAnimate) {
     isPillTransitionEnabled.value = false;
+  } else {
+    cancelTransitionEnable();
+    isPillTransitionEnabled.value = true;
   }
 
   pillMetrics.value = {
-    x: btn.offsetLeft,
-    y: btn.offsetTop,
-    width: btn.offsetWidth,
-    height: btn.offsetHeight,
+    x: nextX,
+    y: nextY,
+    width: nextWidth,
+    height: nextHeight,
     visible: true,
   };
 
-  if (!wasVisible && typeof window !== 'undefined') {
-    if (pillEnableRafId !== null) window.cancelAnimationFrame(pillEnableRafId);
-    pillEnableRafId = window.requestAnimationFrame(() => {
-      pillEnableRafId = null;
-      if (!isUnmounted && pillMetrics.value.visible) {
-        isPillTransitionEnabled.value = true;
-      }
-    });
+  if (!shouldAnimate) {
+    enableTransitionAfterCommit();
   }
 };
 
-watch(activeLens, updatePillPosition);
+const scheduleMeasure = () => {
+  if (isUnmounted) return;
+  if (typeof window === 'undefined') {
+    measurePillNow();
+    return;
+  }
+  if (measureRafId !== null) {
+    window.cancelAnimationFrame(measureRafId);
+  }
+  measureRafId = window.requestAnimationFrame(() => {
+    measureRafId = null;
+    measurePillNow();
+  });
+};
 
-// ==========================================
-// 7. SMART SCROLL MOBIL (rAF-throttled + prag anti-jitter)
-// ==========================================
+const handleWindowResize = () => scheduleMeasure();
+
+watch(activeLens, () => {
+  nextTick(scheduleMeasure);
+});
+
+const mobileNavRef = ref<HTMLElement | null>(null);
 const showMobileNav = ref(true);
 let lastScrollY = 0;
 let scrollRafId: number | null = null;
@@ -397,7 +470,11 @@ const handleScroll = () => {
     scrollRafId = null;
     if (isUnmounted) return;
     const currentY = Math.max(0, window.scrollY || document.documentElement.scrollTop || 0);
-    if (currentY < 60) {
+    const hasMobileNavFocus =
+      typeof document !== 'undefined' &&
+      Boolean(mobileNavRef.value?.contains(document.activeElement));
+
+    if (currentY < 60 || hasMobileNavFocus) {
       showMobileNav.value = true;
     } else if (currentY - lastScrollY > SCROLL_DELTA_THRESHOLD) {
       showMobileNav.value = false;
@@ -408,65 +485,72 @@ const handleScroll = () => {
   });
 };
 
-// Închide dropdown-ul și resetează bara mobilă la schimbarea rutei
 watch(
   () => route.fullPath,
   () => {
     closeDropdown(false);
     showMobileNav.value = true;
+    lastScrollY = 0;
   }
 );
 
-// ==========================================
-// LIFECYCLE HOOKS & CLEANUP COMPLET
-// ==========================================
 onMounted(() => {
-  window.addEventListener('scroll', handleScroll, { passive: true });
+  if (typeof window !== 'undefined') {
+    window.addEventListener('scroll', handleScroll, { passive: true });
+  }
 
   if (typeof ResizeObserver !== 'undefined' && desktopNavRef.value) {
-    navResizeObserver = new ResizeObserver(updatePillPosition);
+    navResizeObserver = new ResizeObserver(scheduleMeasure);
     navResizeObserver.observe(desktopNavRef.value);
-  } else {
-    window.addEventListener('resize', updatePillPosition);
+  } else if (typeof window !== 'undefined') {
+    usingWindowResize = true;
+    window.addEventListener('resize', handleWindowResize);
   }
 
   syncCachedAvatarError();
-  updatePillPosition();
+  nextTick(measurePillNow);
 
   if (typeof document !== 'undefined' && 'fonts' in document) {
-    document.fonts.ready.then(() => {
-      if (!isUnmounted) updatePillPosition();
-    });
+    void document.fonts.ready
+      .then(() => {
+        if (!isUnmounted) scheduleMeasure();
+      })
+      .catch(() => {});
   }
 });
 
 onUnmounted(() => {
   isUnmounted = true;
+  desktopBtnRefs.clear();
   detachDropdownListeners();
-  window.removeEventListener('scroll', handleScroll);
-  window.removeEventListener('resize', updatePillPosition);
+  cancelTransitionEnable();
 
+  if (typeof window !== 'undefined') {
+    window.removeEventListener('scroll', handleScroll);
+    if (usingWindowResize) {
+      window.removeEventListener('resize', handleWindowResize);
+      usingWindowResize = false;
+    }
+    if (measureRafId !== null) {
+      window.cancelAnimationFrame(measureRafId);
+      measureRafId = null;
+    }
+    if (scrollRafId !== null) {
+      window.cancelAnimationFrame(scrollRafId);
+      scrollRafId = null;
+    }
+  }
   if (navResizeObserver) {
     navResizeObserver.disconnect();
     navResizeObserver = null;
-  }
-  if (pillEnableRafId !== null) {
-    window.cancelAnimationFrame(pillEnableRafId);
-    pillEnableRafId = null;
-  }
-  if (scrollRafId !== null) {
-    window.cancelAnimationFrame(scrollRafId);
-    scrollRafId = null;
   }
 });
 </script>
 
 <template>
-  <!-- HEADER UNIC ROOT (Nav-ul mobil e teleportat direct în body pentru fixed/overflow safety) -->
   <header
     class="sticky top-0 h-16 md:h-20 px-4 md:px-8 border-b border-white/5 bg-slate-900/50 backdrop-blur-xl flex items-center justify-between select-none z-50 shrink-0"
   >
-    <!-- Logo Area -->
     <button
       type="button"
       @click="handleLogoClick"
@@ -484,7 +568,7 @@ onUnmounted(() => {
       </span>
       <span
         :class="[
-          'text-[9px] md:text-[10px] font-semibold uppercase tracking-wider px-1.5 py-0.5 rounded border transition-colors duration-300 mt-1',
+          'text-[9px] md:text-[10px] font-semibold uppercase tracking-wider px-1.5 py-0.5 rounded border transition-colors duration-300 motion-reduce:transition-none mt-1',
           activeConfig.badgeClass,
         ]"
       >
@@ -492,21 +576,19 @@ onUnmounted(() => {
       </span>
     </button>
 
-    <!-- DESKTOP LENS NAV -->
     <nav
       ref="desktopNavRef"
       aria-label="Workspace lenses"
       class="hidden md:flex relative items-center bg-slate-950/60 p-1.5 rounded-full ring-1 ring-white/10 shadow-2xl gap-2"
     >
-      <!-- Sliding background pill (GPU translate3d, fără layout reflow) -->
       <div
         aria-hidden="true"
-        class="pointer-events-none absolute top-0 left-0 rounded-full ease-[cubic-bezier(0.25,1,0.5,1)] backdrop-blur-md motion-reduce:transition-none"
+        class="pointer-events-none absolute top-0 left-0 rounded-full ease-[cubic-bezier(0.25,1,0.5,1)] backdrop-blur-md will-change-transform motion-reduce:transition-none"
         :style="pillStyle"
         :class="[
           activeConfig.pillClass,
           isPillTransitionEnabled
-            ? 'transition-[transform,width,height,background-color,border-color,opacity] duration-300'
+            ? 'transition-[transform,width,height,background-color,border-color,box-shadow,opacity] duration-300'
             : 'transition-none',
         ]"
       />
@@ -519,7 +601,7 @@ onUnmounted(() => {
         @click="switchLens(lens.id)"
         :aria-label="getLensAriaLabel(lens)"
         :aria-current="activeLens === lens.id ? 'page' : undefined"
-        class="relative z-10 px-6 py-2 rounded-full text-sm font-bold transition-colors duration-200 outline-none focus-visible:ring-2 focus-visible:ring-slate-400 focus-visible:ring-offset-2 focus-visible:ring-offset-slate-950 cursor-pointer"
+        class="relative z-10 px-6 py-2 rounded-full text-sm font-bold transition-colors duration-200 motion-reduce:transition-none outline-none focus-visible:ring-2 focus-visible:ring-slate-400 focus-visible:ring-offset-2 focus-visible:ring-offset-slate-950 cursor-pointer"
         :class="
           activeLens === lens.id
             ? lens.activeTextColor
@@ -544,7 +626,6 @@ onUnmounted(() => {
       </button>
     </nav>
 
-    <!-- User Profile Area -->
     <div ref="profileContainerRef" class="flex items-center gap-3 relative">
       <button
         ref="profileTriggerRef"
@@ -554,7 +635,7 @@ onUnmounted(() => {
         aria-haspopup="menu"
         :aria-expanded="isDropdownOpen"
         :aria-controls="dropdownMenuId"
-        class="w-10 h-10 rounded-full border-2 border-slate-700 hover:border-slate-400 transition-colors overflow-hidden outline-none focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-offset-slate-950 shadow-lg cursor-pointer flex items-center justify-center text-xs font-bold"
+        class="w-10 h-10 rounded-full border-2 border-slate-700 hover:border-slate-400 transition-colors motion-reduce:transition-none overflow-hidden outline-none focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-offset-slate-950 shadow-lg cursor-pointer flex items-center justify-center text-xs font-bold"
         :class="[
           activeTheme.focusVisibleRing,
           hasValidAvatar
@@ -563,10 +644,10 @@ onUnmounted(() => {
         ]"
       >
         <img
-          v-if="hasValidAvatar"
+          v-if="hasValidAvatar && safeAvatarUrl"
           ref="avatarImgRef"
-          :key="safeAvatarUrl!"
-          :src="safeAvatarUrl!"
+          :key="safeAvatarUrl"
+          :src="safeAvatarUrl"
           width="40"
           height="40"
           loading="eager"
@@ -580,7 +661,6 @@ onUnmounted(() => {
         <span v-else aria-hidden="true">{{ avatarInitials }}</span>
       </button>
 
-      <!-- Dropdown Menu -->
       <transition
         enter-active-class="transition ease-out duration-150 motion-reduce:transition-none"
         enter-from-class="opacity-0 translate-y-1.5 scale-95"
@@ -639,12 +719,13 @@ onUnmounted(() => {
       </transition>
     </div>
 
-    <!-- MOBILE BOTTOM NAVIGATION (Teleportat în body, ascuns pe chat activ, safe-area iOS) -->
     <Teleport to="body">
       <nav
         v-if="!isActiveMobileChat"
+        ref="mobileNavRef"
         aria-label="Mobile workspace lenses"
-        :aria-hidden="!showMobileNav"
+        :inert="!showMobileNav"
+        :aria-hidden="!showMobileNav || undefined"
         class="md:hidden fixed left-1/2 -translate-x-1/2 z-50 w-max transition-[transform,opacity] duration-300 ease-out motion-reduce:transition-none bottom-[calc(1rem+env(safe-area-inset-bottom))]"
         :class="
           showMobileNav
@@ -683,12 +764,12 @@ onUnmounted(() => {
               :is="lens.icon"
               :size="20"
               aria-hidden="true"
-              class="transition-transform duration-200 group-active:scale-90 motion-reduce:transition-none"
+              class="transition-transform duration-200 group-active:scale-90 motion-reduce:transition-none motion-reduce:transform-none"
               :class="activeLens === lens.id ? `${lens.activeTextColor} drop-shadow-md` : 'text-slate-500'"
             />
 
             <span
-              class="text-[9px] font-bold tracking-wider transition-colors duration-200"
+              class="text-[9px] font-bold tracking-wider transition-colors duration-200 motion-reduce:transition-none"
               :class="activeLens === lens.id ? lens.activeTextColor : 'text-slate-500'"
             >
               {{ lens.label }}

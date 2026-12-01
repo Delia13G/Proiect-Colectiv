@@ -1,6 +1,5 @@
-<!-- frontend/src/views/ProfileEditView.vue -->
 <script setup lang="ts">
-import { ref, computed, watch, nextTick, onMounted, onUnmounted } from 'vue';
+import { ref, computed, watch, nextTick, onMounted, onUnmounted, useId } from 'vue';
 import {
   useRoute,
   useRouter,
@@ -24,12 +23,14 @@ import ProProfileForm from '../components/profile/ProProfileForm.vue';
 import SocialProfileForm from '../components/profile/SocialProfileForm.vue';
 import DateProfileForm from '../components/profile/DateProfileForm.vue';
 import ProfileLivePreviewCard from '../components/profile/ProfileLivePreviewCard.vue';
+import { useProfileStore } from '../stores/useProfileStore';
 import {
-  useProfileStore,
-  createProfileItemId,
-  validateProfileDraft,
-} from '../stores/useProfileStore';
+  acquireScrollLock,
+  getSafeScrollBehavior,
+  releaseScrollLock,
+} from '../utils/dom';
 import { getLensTheme, normalizeLens } from '../utils/lensTheme';
+import { createProfileItemId, validateProfileDraft } from '../utils/profile';
 import type { ChatLens } from '../types/chat';
 import {
   PROFILE_LIMITS,
@@ -42,8 +43,14 @@ import {
   type UserProfileState,
 } from '../types/profile';
 
-const LENS_SWITCHER_PREFIX = 'profile-lens';
-const LENS_PANEL_ID = 'profile-lens-editor-panel';
+const FOCUSABLE_SELECTOR =
+  'button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])';
+
+const generatedId = useId();
+const lensSwitcherPrefix = `profile-lens-${generatedId}`;
+const lensPanelId = `profile-lens-editor-panel-${generatedId}`;
+const leaveModalTitleId = `leave-modal-title-${generatedId}`;
+const leaveModalDescId = `leave-modal-desc-${generatedId}`;
 
 const route = useRoute();
 const router = useRouter();
@@ -58,9 +65,6 @@ const resolveLensFromRoute = (): ChatLens => {
   return 'PRO';
 };
 
-// ==========================================
-// 1. DRAFT LOCAL, LENTILĂ ACTIVĂ & STĂRI UI
-// ==========================================
 const draft = ref<UserProfileState>(profileStore.createDraftSnapshot());
 const activeLens = ref<ChatLens>(resolveLensFromRoute());
 const hasAttemptedSave = ref(false);
@@ -75,10 +79,15 @@ const datePhotoError = ref<string | null>(null);
 const scrollContainerRef = ref<HTMLElement | null>(null);
 const previewSectionRef = ref<HTMLElement | null>(null);
 const lensCardRef = ref<HTMLElement | null>(null);
+const commonSectionRef = ref<InstanceType<typeof ProfileCommonSection> | null>(null);
+const proFormRef = ref<InstanceType<typeof ProProfileForm> | null>(null);
+const socialFormRef = ref<InstanceType<typeof SocialProfileForm> | null>(null);
+const dateFormRef = ref<InstanceType<typeof DateProfileForm> | null>(null);
 
 let savedBannerTimer: ReturnType<typeof setTimeout> | null = null;
+let pendingLensErrorFocus = false;
+let isUnmounted = false;
 
-// Sincronizează tab-ul dacă userul ajunge pe /profile?lens=... din altă zonă
 watch(
   () => route.query.lens,
   (nextQuery) => {
@@ -91,9 +100,15 @@ watch(
 
 const activeLensTheme = computed(() => getLensTheme(activeLens.value));
 const activeTabId = computed(
-  () => `${LENS_SWITCHER_PREFIX}-tab-${activeLens.value.toLowerCase()}`
+  () => `${lensSwitcherPrefix}-tab-${activeLens.value.toLowerCase()}`
 );
 const saveShortcutLabel = computed(() => (isMac.value ? '⌘S' : 'Ctrl+S'));
+
+const verifiedEmail = computed(() =>
+  profileStore.profile.core.emailVerified && profileStore.profile.core.email.trim()
+    ? profileStore.profile.core.email
+    : null
+);
 
 const dirty = computed(() => profileStore.computeDirtySections(draft.value));
 const validation = computed(() => validateProfileDraft(draft.value));
@@ -129,9 +144,12 @@ const dirtySummaryText = computed(() => {
   return sections.length > 0 ? sections.join(' · ') : '';
 });
 
-// ==========================================
-// 2. ACTUALIZĂRI DRAFT & UPLOAD POZE (CU CURĂȚARE BLOB-URI)
-// ==========================================
+const clearSaveError = () => {
+  if (profileStore.saveError) {
+    profileStore.saveError = null;
+  }
+};
+
 const clearAllUploadErrors = () => {
   coreAvatarError.value = null;
   proAvatarError.value = null;
@@ -140,23 +158,28 @@ const clearAllUploadErrors = () => {
 };
 
 const updateCore = (next: CoreProfile) => {
+  clearSaveError();
   draft.value.core = next;
 };
 
 const updatePro = (next: ProLensProfile) => {
+  clearSaveError();
   draft.value.lenses.PRO = next;
 };
 
 const updateSocial = (next: SocialLensProfile) => {
+  clearSaveError();
   draft.value.lenses.SOCIAL = next;
 };
 
 const updateDate = (next: DateLensProfile) => {
+  clearSaveError();
   draft.value.lenses.DATE = next;
   profileStore.revokeUnusedBlobUrls(draft.value);
 };
 
 const handleCoreAvatarUpload = (file: File) => {
+  clearSaveError();
   coreAvatarError.value = null;
   const result = profileStore.createImageBlobUrl(file);
   if (!result.ok) {
@@ -168,12 +191,14 @@ const handleCoreAvatarUpload = (file: File) => {
 };
 
 const handleCoreAvatarRemove = () => {
+  clearSaveError();
   coreAvatarError.value = null;
   draft.value.core = { ...draft.value.core, defaultAvatarUrl: null };
   profileStore.revokeUnusedBlobUrls(draft.value);
 };
 
 const handleProAvatarUpload = (file: File) => {
+  clearSaveError();
   proAvatarError.value = null;
   const result = profileStore.createImageBlobUrl(file);
   if (!result.ok) {
@@ -185,12 +210,14 @@ const handleProAvatarUpload = (file: File) => {
 };
 
 const handleProAvatarClear = () => {
+  clearSaveError();
   proAvatarError.value = null;
   draft.value.lenses.PRO = { ...draft.value.lenses.PRO, avatarOverrideUrl: null };
   profileStore.revokeUnusedBlobUrls(draft.value);
 };
 
 const handleSocialAvatarUpload = (file: File) => {
+  clearSaveError();
   socialAvatarError.value = null;
   const result = profileStore.createImageBlobUrl(file);
   if (!result.ok) {
@@ -202,12 +229,14 @@ const handleSocialAvatarUpload = (file: File) => {
 };
 
 const handleSocialAvatarClear = () => {
+  clearSaveError();
   socialAvatarError.value = null;
   draft.value.lenses.SOCIAL = { ...draft.value.lenses.SOCIAL, avatarOverrideUrl: null };
   profileStore.revokeUnusedBlobUrls(draft.value);
 };
 
 const handleDatePhotosUpload = (files: File[]) => {
+  clearSaveError();
   datePhotoError.value = null;
   const existing = draft.value.lenses.DATE.photos;
   const remaining = Math.max(0, PROFILE_LIMITS.MAX_DATE_PHOTOS - existing.length);
@@ -241,37 +270,75 @@ const handleDatePhotosUpload = (files: File[]) => {
   }
 };
 
-// ==========================================
-// 3. SALVARE, DISCARD & SCROLL LA EROARE / PREVIEW
-// ==========================================
+const focusActiveLensError = () => {
+  if (isUnmounted) return;
+  let focused = false;
+  if (activeLens.value === 'PRO') {
+    focused = proFormRef.value?.focusFirstError() ?? false;
+  } else if (activeLens.value === 'SOCIAL') {
+    focused = socialFormRef.value?.focusFirstError() ?? false;
+  } else {
+    focused = dateFormRef.value?.focusFirstError() ?? false;
+  }
+
+  if (!focused) {
+    lensCardRef.value?.scrollIntoView({
+      behavior: getSafeScrollBehavior('smooth'),
+      block: 'start',
+    });
+  }
+};
+
+const onLensFormAfterEnter = () => {
+  if (!pendingLensErrorFocus) return;
+  pendingLensErrorFocus = false;
+  nextTick(focusActiveLensError);
+};
+
 const triggerSavedBanner = () => {
   showSavedBanner.value = true;
   if (savedBannerTimer) clearTimeout(savedBannerTimer);
   savedBannerTimer = setTimeout(() => {
-    showSavedBanner.value = false;
+    if (!isUnmounted) {
+      showSavedBanner.value = false;
+    }
     savedBannerTimer = null;
   }, 3500);
 };
 
 const handleSave = async () => {
-  if (profileStore.isSaving) return;
+  if (!dirty.value.any || profileStore.isSaving) return;
   hasAttemptedSave.value = true;
 
   const result = await profileStore.saveProfile(draft.value);
+  if (isUnmounted) return;
+
   if (!result.ok) {
     if (validation.value.errorCounts.core > 0) {
-      scrollContainerRef.value?.scrollTo({ top: 0, behavior: 'smooth' });
-    } else if (result.firstInvalidLens) {
-      activeLens.value = result.firstInvalidLens;
       nextTick(() => {
-        lensCardRef.value?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        if (isUnmounted) return;
+        const focused = commonSectionRef.value?.focusFirstError() ?? false;
+        if (!focused) {
+          scrollContainerRef.value?.scrollTo({
+            top: 0,
+            behavior: getSafeScrollBehavior('smooth'),
+          });
+        }
       });
+    } else if (result.firstInvalidLens) {
+      if (activeLens.value !== result.firstInvalidLens) {
+        pendingLensErrorFocus = true;
+        activeLens.value = result.firstInvalidLens;
+      } else {
+        nextTick(focusActiveLensError);
+      }
     }
     return;
   }
 
   draft.value = profileStore.createDraftSnapshot();
   hasAttemptedSave.value = false;
+  pendingLensErrorFocus = false;
   clearAllUploadErrors();
   triggerSavedBanner();
 };
@@ -280,17 +347,21 @@ const handleDiscard = () => {
   if (profileStore.isSaving) return;
   draft.value = profileStore.createDraftSnapshot();
   hasAttemptedSave.value = false;
+  pendingLensErrorFocus = false;
   clearAllUploadErrors();
-  profileStore.saveError = null;
+  clearSaveError();
   profileStore.revokeUnusedBlobUrls(draft.value);
 };
 
 const scrollToMobilePreview = () => {
-  previewSectionRef.value?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  previewSectionRef.value?.scrollIntoView({
+    behavior: getSafeScrollBehavior('smooth'),
+    block: 'start',
+  });
 };
 
 const goBack = () => {
-  if (typeof window !== 'undefined' && window.history.length > 1) {
+  if (typeof window !== 'undefined' && Boolean(window.history.state?.back)) {
     router.back();
     return;
   }
@@ -300,42 +371,72 @@ const goBack = () => {
       : activeLens.value === 'DATE'
         ? 'dating'
         : 'pro-home';
-  router.push({ name: fallbackName });
+  void router.push({ name: fallbackName });
 };
 
-// ==========================================
-// 4. GARDĂ MODIFICĂRI NESALVATE (Modal accesibil + beforeunload)
-// ==========================================
 const isLeaveModalOpen = ref(false);
 const pendingRoute = ref<RouteLocationNormalized | null>(null);
+const leaveDialogRef = ref<HTMLElement | null>(null);
 const leaveStayBtnRef = ref<HTMLButtonElement | null>(null);
 let bypassLeaveGuard = false;
+let hasLeaveModalScrollLock = false;
+let previouslyFocusedBeforeLeaveModal: HTMLElement | null = null;
+
+const closeLeaveModal = (restoreFocus: boolean) => {
+  isLeaveModalOpen.value = false;
+  pendingRoute.value = null;
+  if (hasLeaveModalScrollLock) {
+    releaseScrollLock();
+    hasLeaveModalScrollLock = false;
+  }
+
+  const toRestore = previouslyFocusedBeforeLeaveModal;
+  previouslyFocusedBeforeLeaveModal = null;
+  if (restoreFocus && toRestore && typeof document !== 'undefined') {
+    nextTick(() => {
+      if (!isUnmounted && document.contains(toRestore)) {
+        toRestore.focus();
+      }
+    });
+  }
+};
 
 onBeforeRouteLeave((to) => {
   if (bypassLeaveGuard || !dirty.value.any) {
     return true;
   }
+  if (typeof document !== 'undefined') {
+    previouslyFocusedBeforeLeaveModal =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  }
   pendingRoute.value = to;
   isLeaveModalOpen.value = true;
-  nextTick(() => leaveStayBtnRef.value?.focus());
+  if (!hasLeaveModalScrollLock) {
+    acquireScrollLock();
+    hasLeaveModalScrollLock = true;
+  }
+  nextTick(() => {
+    if (!isUnmounted) leaveStayBtnRef.value?.focus();
+  });
   return false;
 });
 
 const cancelLeave = () => {
-  isLeaveModalOpen.value = false;
-  pendingRoute.value = null;
+  closeLeaveModal(true);
 };
 
 const confirmDiscardAndLeave = async () => {
   const target = pendingRoute.value;
-  isLeaveModalOpen.value = false;
-  pendingRoute.value = null;
+  closeLeaveModal(false);
   bypassLeaveGuard = true;
   profileStore.revokeUnusedBlobUrls();
-  if (target) {
-    await router.push(target.fullPath);
+  try {
+    if (target) {
+      await router.push(target.fullPath);
+    }
+  } finally {
+    bypassLeaveGuard = false;
   }
-  bypassLeaveGuard = false;
 };
 
 const handleBeforeUnload = (event: BeforeUnloadEvent) => {
@@ -345,35 +446,83 @@ const handleBeforeUnload = (event: BeforeUnloadEvent) => {
 };
 
 const handleGlobalKeyDown = (event: KeyboardEvent) => {
+  if (event.defaultPrevented || event.isComposing || event.key === 'Process') return;
+
   if (isLeaveModalOpen.value) {
     if (event.key === 'Escape') {
+      if (event.repeat) return;
       event.preventDefault();
+      event.stopPropagation();
       cancelLeave();
+      return;
+    }
+
+    if (event.key === 'Tab' && leaveDialogRef.value) {
+      const focusables = Array.from(
+        leaveDialogRef.value.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)
+      ).filter((el) => el.getClientRects().length > 0);
+      if (focusables.length === 0) {
+        event.preventDefault();
+        return;
+      }
+
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      const active = document.activeElement as HTMLElement | null;
+
+      if (event.shiftKey) {
+        if (!active || active === first || !leaveDialogRef.value.contains(active)) {
+          event.preventDefault();
+          last?.focus();
+        }
+      } else if (!active || active === last || !leaveDialogRef.value.contains(active)) {
+        event.preventDefault();
+        first?.focus();
+      }
     }
     return;
   }
 
-  if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') {
+  if (event.repeat) return;
+
+  const isSaveModifier = isMac.value
+    ? event.metaKey && !event.ctrlKey
+    : event.ctrlKey && !event.metaKey;
+
+  if (isSaveModifier && !event.altKey && !event.shiftKey && event.key.toLowerCase() === 's') {
     event.preventDefault();
     if (dirty.value.any && !profileStore.isSaving) {
-      handleSave();
+      void handleSave();
     }
   }
 };
 
 onMounted(() => {
-  isMac.value = /Mac|iPhone|iPad|iPod/i.test(navigator.userAgent);
-  window.addEventListener('beforeunload', handleBeforeUnload);
-  window.addEventListener('keydown', handleGlobalKeyDown);
+  if (typeof navigator !== 'undefined') {
+    isMac.value = /Mac|iPhone|iPad|iPod/i.test(navigator.userAgent);
+  }
+  if (typeof window !== 'undefined') {
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    window.addEventListener('keydown', handleGlobalKeyDown);
+  }
 });
 
 onUnmounted(() => {
-  window.removeEventListener('beforeunload', handleBeforeUnload);
-  window.removeEventListener('keydown', handleGlobalKeyDown);
+  isUnmounted = true;
+  if (typeof window !== 'undefined') {
+    window.removeEventListener('beforeunload', handleBeforeUnload);
+    window.removeEventListener('keydown', handleGlobalKeyDown);
+  }
   if (savedBannerTimer) {
     clearTimeout(savedBannerTimer);
     savedBannerTimer = null;
   }
+  if (hasLeaveModalScrollLock) {
+    releaseScrollLock();
+    hasLeaveModalScrollLock = false;
+  }
+  previouslyFocusedBeforeLeaveModal = null;
+  clearSaveError();
   profileStore.revokeUnusedBlobUrls();
 });
 </script>
@@ -384,7 +533,6 @@ onUnmounted(() => {
     class="h-full min-h-0 w-full overflow-y-auto bg-slate-950/50"
   >
     <div class="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 py-6 sm:py-8 pb-28 space-y-6">
-      <!-- TOP BAR PAGINĂ -->
       <div class="flex flex-wrap items-center justify-between gap-4">
         <div class="flex items-center gap-3 min-w-0">
           <button
@@ -407,7 +555,6 @@ onUnmounted(() => {
         </div>
 
         <div class="flex items-center gap-2.5">
-          <!-- Jump rapid la preview pe mobil/tabletă -->
           <button
             type="button"
             @click="scrollToMobilePreview"
@@ -417,12 +564,11 @@ onUnmounted(() => {
             <span>Preview</span>
           </button>
 
-          <!-- Save rapid din header (Desktop) -->
           <button
             type="button"
             :disabled="!dirty.any || profileStore.isSaving"
             @click="handleSave"
-            class="inline-flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold text-white shadow-lg transition-all cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-white/60 disabled:opacity-40 disabled:cursor-not-allowed active:scale-95"
+            class="inline-flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold text-white shadow-lg transition-all motion-reduce:transition-none motion-reduce:transform-none cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-white/60 disabled:opacity-40 disabled:cursor-not-allowed enabled:active:scale-95"
             :class="activeLensTheme.bg"
           >
             <Loader2
@@ -437,13 +583,12 @@ onUnmounted(() => {
         </div>
       </div>
 
-      <!-- BANNER SUCCES / EROARE GLOBALĂ -->
       <transition name="fade-slide">
         <div
           v-if="showSavedBanner"
           role="status"
           aria-live="polite"
-          class="flex items-center justify-between gap-3 px-4 py-3 rounded-2xl bg-emerald-500/12 border border-emerald-500/30 text-xs text-emerald-200"
+          class="flex items-center justify-between gap-3 px-4 py-3 rounded-2xl bg-emerald-500/15 border border-emerald-500/30 text-xs text-emerald-200"
         >
           <div class="flex items-center gap-2">
             <Check :size="16" class="text-emerald-400 shrink-0" aria-hidden="true" />
@@ -453,7 +598,7 @@ onUnmounted(() => {
             type="button"
             @click="showSavedBanner = false"
             aria-label="Dismiss notification"
-            class="text-emerald-300/70 hover:text-emerald-200 cursor-pointer outline-none"
+            class="text-emerald-300/70 hover:text-emerald-200 cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-emerald-400 rounded-md p-0.5"
           >
             <X :size="15" aria-hidden="true" />
           </button>
@@ -464,7 +609,7 @@ onUnmounted(() => {
         <div
           v-if="hasAttemptedSave && (!validation.isValid || profileStore.saveError)"
           role="alert"
-          class="flex items-center gap-2.5 px-4 py-3 rounded-2xl bg-rose-500/12 border border-rose-500/30 text-xs text-rose-200"
+          class="flex items-center gap-2.5 px-4 py-3 rounded-2xl bg-rose-500/15 border border-rose-500/30 text-xs text-rose-200"
         >
           <AlertCircle :size="16" class="text-rose-400 shrink-0" aria-hidden="true" />
           <span>
@@ -473,16 +618,15 @@ onUnmounted(() => {
         </div>
       </transition>
 
-      <!-- LAYOUT PRINCIPAL PE 2 COLOANE (Stânga: Editor, Dreapta: Live Preview Sticky) -->
       <div class="grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_360px] xl:grid-cols-[minmax(0,1fr)_380px] gap-6 items-start">
-        <!-- COLOANA STÂNGĂ: ZONA COMUNĂ + SWITCHER PE LENTILE -->
         <form class="space-y-6 min-w-0" novalidate @submit.prevent="handleSave">
-          <!-- 1. ZONA COMUNĂ -->
           <ProfileCommonSection
+            ref="commonSectionRef"
             :model-value="draft.core"
             :active-lens="activeLens"
             :errors="visibleErrors.core"
             :avatar-error="coreAvatarError"
+            :verified-email="verifiedEmail"
             :is-dirty="dirty.core"
             :disabled="profileStore.isSaving"
             @update:model-value="updateCore"
@@ -490,11 +634,10 @@ onUnmounted(() => {
             @remove-avatar="handleCoreAvatarRemove"
           />
 
-          <!-- 2. ZONA SPECIFICĂ FIECĂREI LENTILE (Cu Switcher Sliding Pill) -->
           <section
             ref="lensCardRef"
             aria-label="Lens-specific profile settings"
-            class="rounded-2xl bg-slate-900/70 backdrop-blur-xl border p-5 sm:p-6 shadow-xl space-y-6 transition-colors duration-300"
+            class="rounded-2xl bg-slate-900/70 backdrop-blur-xl border p-5 sm:p-6 shadow-xl space-y-6 transition-colors duration-300 motion-reduce:transition-none"
             :class="activeLensTheme.chatTheme.border"
           >
             <div class="space-y-3">
@@ -510,22 +653,22 @@ onUnmounted(() => {
                 :active-states="lensActiveStates"
                 :dirty-sections="dirty"
                 :error-counts="visibleErrorCounts"
-                :panel-id="LENS_PANEL_ID"
-                :id-prefix="LENS_SWITCHER_PREFIX"
+                :panel-id="lensPanelId"
+                :id-prefix="lensSwitcherPrefix"
                 :disabled="profileStore.isSaving"
               />
             </div>
 
-            <!-- Panel Activ -->
             <div
-              :id="LENS_PANEL_ID"
+              :id="lensPanelId"
               role="tabpanel"
               :aria-labelledby="activeTabId"
               class="pt-1"
             >
-              <transition name="tab-fade" mode="out-in">
+              <transition name="tab-fade" mode="out-in" @after-enter="onLensFormAfterEnter">
                 <ProProfileForm
                   v-if="activeLens === 'PRO'"
+                  ref="proFormRef"
                   key="pro-form"
                   :model-value="draft.lenses.PRO"
                   :default-avatar-url="draft.core.defaultAvatarUrl"
@@ -540,6 +683,7 @@ onUnmounted(() => {
 
                 <SocialProfileForm
                   v-else-if="activeLens === 'SOCIAL'"
+                  ref="socialFormRef"
                   key="social-form"
                   :model-value="draft.lenses.SOCIAL"
                   :default-avatar-url="draft.core.defaultAvatarUrl"
@@ -554,6 +698,7 @@ onUnmounted(() => {
 
                 <DateProfileForm
                   v-else
+                  ref="dateFormRef"
                   key="date-form"
                   :model-value="draft.lenses.DATE"
                   :university="draft.core.university"
@@ -568,7 +713,6 @@ onUnmounted(() => {
           </section>
         </form>
 
-        <!-- COLOANA DREAPTĂ: LIVE PREVIEW STICKY -->
         <aside
           ref="previewSectionRef"
           aria-label="Live profile preview"
@@ -583,7 +727,6 @@ onUnmounted(() => {
       </div>
     </div>
 
-    <!-- BARĂ STICKY JOS PENTRU MODIFICĂRI NESALVATE -->
     <transition name="bar-slide">
       <div
         v-if="dirty.any"
@@ -611,7 +754,7 @@ onUnmounted(() => {
               type="button"
               :disabled="profileStore.isSaving"
               @click="handleDiscard"
-              class="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-white/10 text-xs font-semibold text-slate-200 transition-colors cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-slate-400 disabled:opacity-50"
+              class="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-white/10 text-xs font-semibold text-slate-200 transition-colors cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-slate-400 disabled:opacity-50 disabled:cursor-not-allowed"
             >
               <RotateCcw :size="14" aria-hidden="true" />
               <span>Discard</span>
@@ -621,7 +764,7 @@ onUnmounted(() => {
               type="button"
               :disabled="profileStore.isSaving"
               @click="handleSave"
-              class="inline-flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold text-white shadow-lg transition-all cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-white/60 disabled:opacity-50 active:scale-95"
+              class="inline-flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold text-white shadow-lg transition-all motion-reduce:transition-none motion-reduce:transform-none cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-white/60 disabled:opacity-50 disabled:cursor-not-allowed enabled:active:scale-95"
               :class="activeLensTheme.bg"
             >
               <Loader2
@@ -643,7 +786,6 @@ onUnmounted(() => {
       </div>
     </transition>
 
-    <!-- MODAL CONFIRMARE PĂRĂSIRE PAGINĂ CU MODIFICĂRI NESALVATE -->
     <Teleport to="body">
       <transition name="fade-slide">
         <div
@@ -652,10 +794,11 @@ onUnmounted(() => {
           @click.self="cancelLeave"
         >
           <div
+            ref="leaveDialogRef"
             role="dialog"
             aria-modal="true"
-            aria-labelledby="leave-modal-title"
-            aria-describedby="leave-modal-desc"
+            :aria-labelledby="leaveModalTitleId"
+            :aria-describedby="leaveModalDescId"
             class="w-full max-w-sm rounded-2xl bg-slate-900 border border-white/15 shadow-2xl p-5 space-y-4"
           >
             <div class="flex items-start gap-3">
@@ -665,10 +808,10 @@ onUnmounted(() => {
                 <AlertTriangle :size="20" aria-hidden="true" />
               </div>
               <div class="space-y-1">
-                <h2 id="leave-modal-title" class="text-sm font-bold text-white">
+                <h2 :id="leaveModalTitleId" class="text-sm font-bold text-white">
                   Discard unsaved changes?
                 </h2>
-                <p id="leave-modal-desc" class="text-xs text-slate-400 leading-relaxed">
+                <p :id="leaveModalDescId" class="text-xs text-slate-400 leading-relaxed">
                   You edited <strong class="text-slate-200">{{ dirtySummaryText }}</strong>. If you
                   leave now, your changes will be lost.
                 </p>

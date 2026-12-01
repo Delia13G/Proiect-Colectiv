@@ -1,14 +1,25 @@
+@layer theme, base, primevue, components, utilities;
+
 @import "tailwindcss";
 
-/* Ascunde iconița default de ochi (password reveal) din Chrome/Edge */
-input[type="password"]::-ms-reveal,
-input[type="password"]::-ms-clear {
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    color-scheme: dark;
+  }
+
+  input[type="password"]::-ms-reveal,
+  input[type="password"]::-ms-clear {
     display: none;
+  }
 }
 
-input[type="password"]::-webkit-credentials-auto-fill-button {
-    visibility: hidden;
-    pointer-events: none;
-    position: absolute;
-    right: 0;
+@utility scrollbar-hide {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+
+  &::-webkit-scrollbar {
+    display: none;
+  }
 }

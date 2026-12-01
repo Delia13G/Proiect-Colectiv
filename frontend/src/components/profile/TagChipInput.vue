@@ -1,6 +1,6 @@
 <!-- frontend/src/components/profile/TagChipInput.vue -->
 <script setup lang="ts">
-import { ref, computed, nextTick, onUnmounted } from 'vue';
+import { ref, computed, nextTick, onUnmounted, useId } from 'vue';
 import { X, Plus, AlertCircle, Check } from 'lucide-vue-next';
 import { getLensTheme } from '../../utils/lensTheme';
 import { PROFILE_LIMITS } from '../../types/profile';
@@ -20,8 +20,6 @@ export interface TagChipInputProps {
   id?: string;
 }
 
-let instanceSeq = 0;
-
 const props = withDefaults(defineProps<TagChipInputProps>(), {
   activeLens: 'PRO',
   placeholder: 'Type and press Enter...',
@@ -38,8 +36,8 @@ const emit = defineEmits<{
   'update:modelValue': [tags: string[]];
 }>();
 
-const instanceId = ++instanceSeq;
-const baseId = computed(() => props.id || `tag-chip-input-${instanceId}`);
+const generatedId = useId();
+const baseId = computed(() => props.id || `tag-chip-input-${generatedId}`);
 const labelId = computed(() => `${baseId.value}-label`);
 const inputId = computed(() => baseId.value);
 const errorId = computed(() => `${baseId.value}-error`);
@@ -60,22 +58,31 @@ const safeMaxTagLength = computed(() =>
 
 const lensTheme = computed(() => getLensTheme(props.activeLens));
 
+const rootRef = ref<HTMLElement | null>(null);
 const inputRef = ref<HTMLInputElement | null>(null);
-const removeBtnRefs = new Map<number, HTMLButtonElement>();
+const removeBtnRefs = new Map<string, HTMLButtonElement>();
 const draftTag = ref('');
 const inlineNotice = ref<string | null>(null);
 const highlightedTagKey = ref<string | null>(null);
 const liveAnnouncement = ref('');
+const isComposing = ref(false);
 
 let noticeTimer: ReturnType<typeof setTimeout> | null = null;
 let highlightTimer: ReturnType<typeof setTimeout> | null = null;
 let isUnmounted = false;
 
-const normalizeKey = (raw: string): string =>
-  raw.normalize('NFC').trim().replace(/\s+/g, ' ').toLowerCase();
+const normalizeSpaces = (raw: string): string =>
+  raw.normalize('NFC').trim().replace(/\s+/g, ' ');
 
+const normalizeKey = (raw: string): string =>
+  normalizeSpaces(raw).toLowerCase();
+
+// Trunchiere sigură pe code points Unicode (evită tăierea emoji-urilor și spațiile trailing)
 const cleanTag = (raw: string): string =>
-  raw.normalize('NFC').trim().replace(/\s+/g, ' ').slice(0, safeMaxTagLength.value);
+  Array.from(normalizeSpaces(raw))
+    .slice(0, safeMaxTagLength.value)
+    .join('')
+    .trimEnd();
 
 const isAtLimit = computed(() => props.modelValue.length >= safeMaxTags.value);
 
@@ -99,50 +106,79 @@ const renderedTags = computed(() => {
   });
 });
 
-// Sugestiile disponibile, filtrate live pe măsură ce userul tastează
-const availableSuggestions = computed(() => {
-  if (isAtLimit.value || props.suggestions.length === 0) return [];
+// Sugestiile disponibile, deduplicate și filtrate live într-o singură parcurgere
+const suggestionsState = computed(() => {
+  if (isAtLimit.value || props.suggestions.length === 0) {
+    return { items: [] as Array<{ label: string; key: string }>, isFiltering: false };
+  }
 
-  const unselected = props.suggestions.filter(
-    (item) => !normalizedExistingSet.value.has(normalizeKey(item))
-  );
+  const seenSuggestions = new Set<string>();
+  const unselected: Array<{ label: string; key: string }> = [];
+
+  for (const rawItem of props.suggestions) {
+    const label = normalizeSpaces(rawItem);
+    const key = label.toLowerCase();
+    if (!key || seenSuggestions.has(key) || normalizedExistingSet.value.has(key)) {
+      continue;
+    }
+    seenSuggestions.add(key);
+    unselected.push({ label, key });
+  }
 
   const query = normalizeKey(draftTag.value);
-  if (!query) return unselected;
+  if (!query) {
+    return { items: unselected, isFiltering: false };
+  }
 
-  const matched = unselected.filter((item) => normalizeKey(item).includes(query));
-  return matched.length > 0 ? matched : unselected;
-});
-
-const isFilteringSuggestions = computed(() => {
-  const query = normalizeKey(draftTag.value);
-  if (!query || isAtLimit.value || props.suggestions.length === 0) return false;
-  return props.suggestions.some(
-    (item) =>
-      !normalizedExistingSet.value.has(normalizeKey(item)) &&
-      normalizeKey(item).includes(query)
-  );
+  const matched = unselected.filter((item) => item.key.includes(query));
+  return matched.length > 0
+    ? { items: matched, isFiltering: true }
+    : { items: unselected, isFiltering: false };
 });
 
 // Referințe strict sincronizate cu elementele prezente real în DOM
 const describedBy = computed(() => {
   const ids: string[] = [];
-  if (props.error) {
-    ids.push(errorId.value);
-  } else {
-    if (inlineNotice.value) ids.push(noticeId.value);
-    if (props.helperText) ids.push(helperId.value);
-  }
+  if (props.error) ids.push(errorId.value);
+  if (inlineNotice.value) ids.push(noticeId.value);
+  if (!props.error && props.helperText) ids.push(helperId.value);
   return ids.length > 0 ? ids.join(' ') : undefined;
 });
 
-const setRemoveBtnRef = (index: number, el: unknown) => {
-  if (el instanceof HTMLButtonElement) removeBtnRefs.set(index, el);
-  else removeBtnRefs.delete(index);
+const setRemoveBtnRef = (key: string, el: unknown) => {
+  if (el instanceof HTMLButtonElement) removeBtnRefs.set(key, el);
+  else removeBtnRefs.delete(key);
 };
 
-const showNotice = (message: string) => {
+const clearNotice = () => {
+  inlineNotice.value = null;
+  if (noticeTimer) {
+    clearTimeout(noticeTimer);
+    noticeTimer = null;
+  }
+};
+
+const clearHighlight = () => {
+  highlightedTagKey.value = null;
+  if (highlightTimer) {
+    clearTimeout(highlightTimer);
+    highlightTimer = null;
+  }
+};
+
+const announce = async (message: string) => {
+  liveAnnouncement.value = '';
+  await nextTick();
+  if (!isUnmounted) {
+    liveAnnouncement.value = message;
+  }
+};
+
+const showNotice = (message: string, shouldAnnounce = true) => {
   inlineNotice.value = message;
+  if (shouldAnnounce) {
+    announce(message);
+  }
   if (noticeTimer) clearTimeout(noticeTimer);
   noticeTimer = setTimeout(() => {
     inlineNotice.value = null;
@@ -159,24 +195,30 @@ const flashDuplicateTag = (normKey: string) => {
   }, 900);
 };
 
-const announce = async (message: string) => {
-  liveAnnouncement.value = '';
-  await nextTick();
-  if (!isUnmounted) {
-    liveAnnouncement.value = message;
-  }
+const focusLastRemoveBtn = () => {
+  const lastTag = renderedTags.value[renderedTags.value.length - 1];
+  const btn = lastTag ? removeBtnRefs.get(lastTag.key) : undefined;
+  btn?.focus();
 };
 
 const focusInput = () => {
-  if (!props.disabled && !isAtLimit.value) {
+  if (props.disabled) return;
+  if (isAtLimit.value) {
+    focusLastRemoveBtn();
+  } else {
     inputRef.value?.focus();
   }
 };
 
-const addTags = (rawItems: string[]): { addedCount: number; hitLimit: boolean; duplicateKey: string | null } => {
-  if (props.disabled) {
-    return { addedCount: 0, hitLimit: false, duplicateKey: null };
-  }
+const restoreFocusAfterAdd = () => {
+  nextTick(() => {
+    if (isUnmounted || props.disabled) return;
+    focusInput();
+  });
+};
+
+const addTags = (rawItems: string[]): void => {
+  if (props.disabled) return;
 
   const next = [...props.modelValue];
   const seen = new Set(normalizedExistingSet.value);
@@ -188,7 +230,7 @@ const addTags = (rawItems: string[]): { addedCount: number; hitLimit: boolean; d
     const cleaned = cleanTag(raw);
     if (!cleaned) continue;
 
-    const lower = cleaned.toLowerCase();
+    const lower = normalizeKey(cleaned);
     if (seen.has(lower)) {
       if (!firstDuplicateKey) firstDuplicateKey = lower;
       continue;
@@ -204,35 +246,35 @@ const addTags = (rawItems: string[]): { addedCount: number; hitLimit: boolean; d
     added.push(cleaned);
   }
 
+  const addedSummary =
+    added.length === 1 ? `Added ${added[0]}.` : `Added ${added.length} items.`;
+
   if (added.length > 0) {
     emit('update:modelValue', next);
-    inlineNotice.value = null;
-    announce(added.length === 1 ? `Added ${added[0]}` : `Added ${added.length} items`);
+    clearNotice();
   }
 
   if (hitLimit) {
-    showNotice(`Maximum of ${safeMaxTags.value} items reached.`);
+    const limitMsg = `Maximum of ${safeMaxTags.value} items reached.`;
+    showNotice(limitMsg, false);
+    announce(added.length > 0 ? `${addedSummary} ${limitMsg}` : limitMsg);
   } else if (firstDuplicateKey && added.length === 0) {
     flashDuplicateTag(firstDuplicateKey);
     showNotice('Already added.');
+  } else if (added.length > 0) {
+    announce(addedSummary);
   }
-
-  return {
-    addedCount: added.length,
-    hitLimit,
-    duplicateKey: firstDuplicateKey,
-  };
 };
 
 const commitDraft = (keepFocus = false) => {
   const raw = draftTag.value.trim();
+  draftTag.value = '';
   if (!raw) return;
 
   addTags(raw.split(/[,;\n]+/));
-  draftTag.value = '';
 
   if (keepFocus) {
-    nextTick(focusInput);
+    restoreFocusAfterAdd();
   }
 };
 
@@ -240,7 +282,7 @@ const handleSuggestionClick = (suggestion: string) => {
   if (props.disabled) return;
   addTags([suggestion]);
   draftTag.value = '';
-  nextTick(focusInput);
+  restoreFocusAfterAdd();
 };
 
 const removeTagAt = (index: number, restoreFocusTo: 'input' | 'adjacent' = 'adjacent') => {
@@ -250,26 +292,44 @@ const removeTagAt = (index: number, restoreFocusTo: 'input' | 'adjacent' = 'adja
 
   const next = props.modelValue.filter((_, i) => i !== index);
   emit('update:modelValue', next);
-  inlineNotice.value = null;
+  clearNotice();
   announce(`Removed ${removed}`);
 
   nextTick(() => {
     if (isUnmounted || props.disabled) return;
-    if (restoreFocusTo === 'input' || next.length === 0) {
+    if (restoreFocusTo === 'input' || renderedTags.value.length === 0) {
       inputRef.value?.focus();
       return;
     }
-    const targetIdx = Math.min(index, next.length - 1);
-    const btn = removeBtnRefs.get(targetIdx);
-    if (btn) btn.focus();
-    else inputRef.value?.focus();
+    const targetIdx = Math.min(index, renderedTags.value.length - 1);
+    const targetTag = renderedTags.value[targetIdx];
+    const btn = targetTag ? removeBtnRefs.get(targetTag.key) : undefined;
+    (btn ?? inputRef.value)?.focus();
   });
 };
 
 const handleKeyDown = (event: KeyboardEvent) => {
-  if (event.isComposing || event.key === 'Process' || props.disabled) return;
+  if (
+    isComposing.value ||
+    event.isComposing ||
+    event.key === 'Process' ||
+    event.ctrlKey ||
+    event.metaKey ||
+    event.altKey ||
+    props.disabled
+  ) {
+    return;
+  }
 
-  if (event.key === 'Enter' || event.key === ',' || event.key === ';') {
+  if (event.key === ',' || event.key === ';') {
+    event.preventDefault();
+    commitDraft(true);
+    return;
+  }
+
+  if (event.key === 'Enter') {
+    // Permite submit-ul nativ al formularului când input-ul este gol
+    if (draftTag.value.length === 0) return;
     event.preventDefault();
     commitDraft(true);
     return;
@@ -292,21 +352,58 @@ const handleKeyDown = (event: KeyboardEvent) => {
   }
 };
 
+// Suport pentru tastaturi mobile (ex. Android/Gboard) unde keydown raportează 'Unidentified'
+const handleInput = (event: Event) => {
+  const inputEvent = event as InputEvent;
+  if (isComposing.value || inputEvent.isComposing || props.disabled) return;
+
+  const value = draftTag.value;
+  if (!/[,;\n]/.test(value)) return;
+
+  const parts = value.split(/[,;\n]/);
+  const trailing = parts.pop() ?? '';
+  const toCommit = parts.filter((part) => part.trim().length > 0);
+
+  draftTag.value = trailing;
+  if (toCommit.length > 0) {
+    addTags(toCommit);
+    restoreFocusAfterAdd();
+  }
+};
+
+const handleCompositionEnd = (event: Event) => {
+  isComposing.value = false;
+  handleInput(event);
+};
+
 const handlePaste = (event: ClipboardEvent) => {
   if (props.disabled) return;
   const pasted = event.clipboardData?.getData('text') ?? '';
   if (!/[,;\n]/.test(pasted)) return;
 
   event.preventDefault();
-  const combined = draftTag.value ? `${draftTag.value},${pasted}` : pasted;
-  addTags(combined.split(/[,;\n]+/));
+  const input = inputRef.value;
+  const start = input?.selectionStart ?? draftTag.value.length;
+  const end = input?.selectionEnd ?? draftTag.value.length;
+  const combined = `${draftTag.value.slice(0, start)}${pasted}${draftTag.value.slice(end)}`;
+
   draftTag.value = '';
+  addTags(combined.split(/[,;\n]+/));
+  restoreFocusAfterAdd();
+};
+
+const handleBlur = (event: FocusEvent) => {
+  // Nu comite draft-ul dacă focusul se mută pe un control din interiorul componentei (Tab spre sugestii, buton Add, X)
+  const nextFocused = event.relatedTarget as Node | null;
+  if (nextFocused && rootRef.value?.contains(nextFocused)) {
+    return;
+  }
+  commitDraft(false);
 };
 
 const handleContainerClick = (event: MouseEvent) => {
   if (props.disabled || isAtLimit.value) return;
-  const target = event.target as HTMLElement | null;
-  if (target?.closest('button')) return;
+  if (event.target instanceof Element && event.target.closest('button')) return;
   inputRef.value?.focus();
 };
 
@@ -315,19 +412,13 @@ defineExpose({ focus: focusInput });
 onUnmounted(() => {
   isUnmounted = true;
   removeBtnRefs.clear();
-  if (noticeTimer) {
-    clearTimeout(noticeTimer);
-    noticeTimer = null;
-  }
-  if (highlightTimer) {
-    clearTimeout(highlightTimer);
-    highlightTimer = null;
-  }
+  clearNotice();
+  clearHighlight();
 });
 </script>
 
 <template>
-  <div class="space-y-2">
+  <div ref="rootRef" class="space-y-2">
     <!-- Label + Counter -->
     <div class="flex items-center justify-between gap-2">
       <label
@@ -370,9 +461,9 @@ onUnmounted(() => {
               : '',
           ]"
         >
-          <span class="truncate">{{ tag.value }}</span>
+          <span class="truncate min-w-0">{{ tag.value }}</span>
           <button
-            :ref="(el) => setRemoveBtnRef(tag.index, el)"
+            :ref="(el) => setRemoveBtnRef(tag.key, el)"
             type="button"
             :disabled="disabled"
             @click.stop="removeTagAt(tag.index, 'adjacent')"
@@ -398,8 +489,11 @@ onUnmounted(() => {
           :aria-invalid="Boolean(error)"
           :aria-describedby="describedBy"
           @keydown="handleKeyDown"
+          @input="handleInput"
+          @compositionstart="isComposing = true"
+          @compositionend="handleCompositionEnd"
           @paste="handlePaste"
-          @blur="commitDraft(false)"
+          @blur="handleBlur"
           class="w-full bg-transparent text-xs text-white placeholder:text-slate-500 py-1 px-1 outline-none disabled:cursor-not-allowed"
         />
         <button
@@ -424,13 +518,7 @@ onUnmounted(() => {
     </div>
 
     <!-- Inline Notice (duplicate / limit) -->
-    <p
-      v-if="inlineNotice && !error"
-      :id="noticeId"
-      role="status"
-      aria-live="polite"
-      class="text-[11px] text-amber-300"
-    >
+    <p v-if="inlineNotice" :id="noticeId" class="text-[11px] text-amber-300">
       {{ inlineNotice }}
     </p>
 
@@ -450,24 +538,24 @@ onUnmounted(() => {
       {{ helperText }}
     </p>
 
-    <!-- Quick Suggestions (filtrate live, fără blur conflict) -->
+    <!-- Quick Suggestions (deduplicate și filtrate live, fără blur conflict) -->
     <div
-      v-if="availableSuggestions.length > 0 && !disabled"
+      v-if="suggestionsState.items.length > 0 && !disabled"
       class="flex flex-wrap items-center gap-1.5 pt-0.5"
     >
       <span class="text-[11px] text-slate-500 mr-0.5">
-        {{ isFilteringSuggestions ? 'Matching:' : 'Suggestions:' }}
+        {{ suggestionsState.isFiltering ? 'Matching:' : 'Suggestions:' }}
       </span>
       <button
-        v-for="suggestion in availableSuggestions"
-        :key="suggestion"
+        v-for="suggestion in suggestionsState.items"
+        :key="suggestion.key"
         type="button"
         @mousedown.prevent
-        @click="handleSuggestionClick(suggestion)"
+        @click="handleSuggestionClick(suggestion.label)"
         class="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-slate-800/70 hover:bg-slate-800 border border-white/10 text-[11px] text-slate-300 hover:text-white transition-colors cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-slate-400"
       >
         <Plus :size="11" class="text-slate-400" aria-hidden="true" />
-        <span>{{ suggestion }}</span>
+        <span>{{ suggestion.label }}</span>
       </button>
     </div>
 
