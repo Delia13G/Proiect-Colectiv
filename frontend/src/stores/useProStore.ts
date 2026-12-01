@@ -2,11 +2,12 @@
 import { defineStore } from 'pinia';
 import { ref, computed } from 'vue';
 
-// --- INTERFACES: SIDEBAR ---
+// --- INTERFACES: SIDEBAR & PROJECTS ---
 export interface Project {
   id: number;
   title: string;
   category: string;
+  description?: string;
   icon?: string;
   isNew?: boolean;
   progress?: number;
@@ -56,7 +57,7 @@ export interface ConnectionPayload {
   pitchMessage: string;
 }
 
-// --- INTERFACES: FILTERS (Preluat din fișierul șters) ---
+// --- INTERFACES: FILTERS ---
 export interface ProFilterState {
   searchQuery: string;
   selectedDomain: string;
@@ -77,7 +78,12 @@ export const useProStore = defineStore('pro', () => {
   const isLoading = ref<boolean>(false);
   const isTalentsLoading = ref<boolean>(false);
 
-  // Starea filtrelor (Preluată din fișierul șters)
+  // Stări modale & notificări proiecte
+  const isCreateProjectModalOpen = ref<boolean>(false);
+  const isAllProjectsModalOpen = ref<boolean>(false);
+  const selectedProjectId = ref<number | null>(null);
+  const proToastMessage = ref<string>('');
+
   const filters = ref<ProFilterState>({
     searchQuery: '',
     selectedDomain: 'it',
@@ -91,6 +97,10 @@ export const useProStore = defineStore('pro', () => {
   // ==========================================
   // GETTERS
   // ==========================================
+  const selectedProject = computed<Project | null>(() =>
+    projects.value.find((p) => p.id === selectedProjectId.value) ?? null
+  );
+
   const sortedChats = computed(() => {
     return [...chats.value].sort((a, b) => {
       if (a.isPinned && !b.isPinned) return -1;
@@ -99,12 +109,12 @@ export const useProStore = defineStore('pro', () => {
       if (!a.isUrgent && b.isUrgent) return 1;
       if (a.hasMention && !b.hasMention) return -1;
       if (!a.hasMention && b.hasMention) return 1;
-      
+
       const aHasUnread = (a.unreadCount || 0) > 0;
       const bHasUnread = (b.unreadCount || 0) > 0;
       if (aHasUnread && !bHasUnread) return -1;
       if (!aHasUnread && bHasUnread) return 1;
-      
+
       const timeA = a.timestamp ? new Date(a.timestamp).getTime() : 0;
       const timeB = b.timestamp ? new Date(b.timestamp).getTime() : 0;
       return timeB - timeA;
@@ -113,23 +123,18 @@ export const useProStore = defineStore('pro', () => {
 
   const activeChatsCount = computed(() => chats.value.length);
 
-  // Computed suprem care aplică filtrele direct pe date!
   const filteredTalents = computed(() => {
-    return talents.value.filter(talent => {
-      // Filtrare după căutare text
-      const matchesSearch = filters.value.searchQuery === '' || 
+    return talents.value.filter((talent) => {
+      const matchesSearch =
+        filters.value.searchQuery === '' ||
         talent.name.toLowerCase().includes(filters.value.searchQuery.toLowerCase()) ||
         talent.role.toLowerCase().includes(filters.value.searchQuery.toLowerCase());
-      
-      // Filtrare după vârstă maximă
-      const matchesAge = talent.age <= filters.value.maxAge;
-      
-      // Filtrare studenți verificați
-      const matchesVerified = !filters.value.onlyVerifiedStudents || talent.verified;
 
-      // Filtrare după skill-uri (trebuie să aibă măcar unul din cele selectate, dacă există)
-      const matchesSkills = filters.value.selectedSkills.length === 0 || 
-        filters.value.selectedSkills.some(skill => talent.skills.includes(skill));
+      const matchesAge = talent.age <= filters.value.maxAge;
+      const matchesVerified = !filters.value.onlyVerifiedStudents || talent.verified;
+      const matchesSkills =
+        filters.value.selectedSkills.length === 0 ||
+        filters.value.selectedSkills.some((skill) => talent.skills.includes(skill));
 
       return matchesSearch && matchesAge && matchesVerified && matchesSkills;
     });
@@ -138,14 +143,46 @@ export const useProStore = defineStore('pro', () => {
   // ==========================================
   // ACTIONS
   // ==========================================
+  const triggerToast = (msg: string) => {
+    proToastMessage.value = msg;
+    setTimeout(() => {
+      if (proToastMessage.value === msg) {
+        proToastMessage.value = '';
+      }
+    }, 4000);
+  };
+
   const fetchProData = async () => {
     isLoading.value = true;
     try {
-      await new Promise(resolve => setTimeout(resolve, 800));
+      await new Promise((resolve) => setTimeout(resolve, 400));
       projects.value = [
-        { id: 1, title: 'Collective Project', category: 'Web App', icon: '💻', isNew: true, progress: 85 },
-        { id: 2, title: 'AI Thesis', category: 'Research', progress: 100 },
-        { id: 3, title: 'Cliq Design', category: 'UI/UX', icon: '🎨', dueSoon: true, progress: 40 }
+        {
+          id: 1,
+          title: 'Collective Project',
+          category: 'Web App',
+          description: 'Aplicație colaborativă pentru studenți cu arhitectură Vue 3, TypeScript și Quarkus.',
+          icon: '💻',
+          isNew: true,
+          progress: 85
+        },
+        {
+          id: 2,
+          title: 'AI Thesis',
+          category: 'Research',
+          description: 'Cercetare și experimente pe modele de învățare automată și analiză geometrică.',
+          icon: '📁',
+          progress: 100
+        },
+        {
+          id: 3,
+          title: 'Cliq Design',
+          category: 'UI/UX',
+          description: 'Sistemul de design unificat pentru lentilele Date, Social și Pro.',
+          icon: '🎨',
+          dueSoon: true,
+          progress: 40
+        }
       ];
       chats.value = [
         { id: 1, name: 'Pavel', message: 'I uploaded the scripts.', avatar: 'https://i.pravatar.cc/150?img=13', unreadCount: 1, role: 'Backend', activityStatus: 'coding', isPinned: true },
@@ -158,8 +195,68 @@ export const useProStore = defineStore('pro', () => {
     }
   };
 
+  // Acțiuni proiecte & modale
+  const openCreateModal = () => {
+    isCreateProjectModalOpen.value = true;
+  };
+
+  const closeCreateModal = () => {
+    isCreateProjectModalOpen.value = false;
+  };
+
+  const openProjectModal = (projectId: number) => {
+    selectedProjectId.value = projectId;
+  };
+
+  const closeProjectModal = () => {
+    selectedProjectId.value = null;
+  };
+
+  const openAllProjectsModal = () => {
+    isAllProjectsModalOpen.value = true;
+  };
+
+  const closeAllProjectsModal = () => {
+    isAllProjectsModalOpen.value = false;
+  };
+
+  const addProject = (payload: { title: string; category: string; description: string }) => {
+    const nextId = projects.value.reduce((max, p) => Math.max(max, p.id), 0) + 1;
+    projects.value.unshift({
+      id: nextId,
+      title: payload.title.trim(),
+      category: payload.category,
+      description: payload.description.trim(),
+      icon: '🚀',
+      isNew: true,
+      progress: 0
+    });
+    triggerToast(`Proiectul „${payload.title.trim()}” a fost adăugat.`);
+  };
+
+  const updateProject = (projectId: number, updates: { progress: number; dueSoon: boolean }) => {
+    const target = projects.value.find((p) => p.id === projectId);
+    if (!target) return;
+    target.progress = updates.progress;
+    target.dueSoon = updates.dueSoon;
+    if (updates.progress === 100) {
+      target.dueSoon = false;
+    }
+    triggerToast(`Progresul pentru „${target.title}” a fost actualizat la ${updates.progress}%.`);
+  };
+
+  const deleteProject = (projectId: number) => {
+    const idx = projects.value.findIndex((p) => p.id === projectId);
+    if (idx === -1) return;
+    const [removed] = projects.value.splice(idx, 1);
+    if (selectedProjectId.value === projectId) {
+      selectedProjectId.value = null;
+    }
+    triggerToast(`Proiectul „${removed.title}” a fost șters.`);
+  };
+
   const markChatAction = (chatId: number) => {
-    const chat = chats.value.find(c => c.id === chatId);
+    const chat = chats.value.find((c) => c.id === chatId);
     if (chat) {
       chat.unreadCount = 0;
       chat.isUrgent = false;
@@ -194,13 +291,12 @@ export const useProStore = defineStore('pro', () => {
       return await response.json();
     } catch {
       await new Promise((resolve) => setTimeout(resolve, 400));
-      const talent = talents.value.find(t => t.id === payload.targetProfileId);
+      const talent = talents.value.find((t) => t.id === payload.targetProfileId);
       if (talent) talent.connected = true;
       return { success: true, message: `Connection request for ${payload.targetName} sent successfully.` };
     }
   };
 
-  // Acțiunile filtrelor preluate din fișierul șters
   const toggleSkill = (skill: string) => {
     const idx = filters.value.selectedSkills.indexOf(skill);
     if (idx > -1) {
@@ -223,21 +319,29 @@ export const useProStore = defineStore('pro', () => {
   };
 
   return {
-    // State
     projects,
     chats,
     talents,
     isLoading,
     isTalentsLoading,
     filters,
-    
-    // Getters
+    isCreateProjectModalOpen,
+    isAllProjectsModalOpen,
+    selectedProject,
+    proToastMessage,
     sortedChats,
     activeChatsCount,
-    filteredTalents, // <- Noul getter care face toată magia UI-ului
-    
-    // Actions
+    filteredTalents,
     fetchProData,
+    openCreateModal,
+    closeCreateModal,
+    openProjectModal,
+    closeProjectModal,
+    openAllProjectsModal,
+    closeAllProjectsModal,
+    addProject,
+    updateProject,
+    deleteProject,
     markChatAction,
     fetchTalents,
     sendConnection,
