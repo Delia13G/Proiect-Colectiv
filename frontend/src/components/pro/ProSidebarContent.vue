@@ -100,7 +100,9 @@ const conversationsButtonLabel = computed(() => {
 });
 
 onMounted(() => {
-  proStore.fetchProData();
+  if (projects.value.length === 0) {
+    proStore.fetchProData();
+  }
 });
 
 const isProjectsOpen = useLocalStorage('cliq-pro-projects-open', true);
@@ -237,7 +239,7 @@ const openChat = (chatId: number) => {
         </div>
         <button
           type="button"
-          @click.stop="emit('create-project')"
+          @click.stop="proStore.openCreateModal(); emit('create-project')"
           aria-label="Create new project"
           class="flex items-center gap-1 text-[11px] font-bold text-indigo-400 hover:text-indigo-300 bg-indigo-500/10 hover:bg-indigo-500/20 px-2 py-1 rounded-md transition-colors focus-visible:ring-2 focus-visible:ring-indigo-500 outline-none cursor-pointer"
         >
@@ -272,8 +274,8 @@ const openChat = (chatId: number) => {
             :isNew="project.isNew"
             :progress="project.progress"
             :dueSoon="project.dueSoon"
-            @click="(id) => emit('open-project', id)"
-            @open-options="(id) => emit('project-options', id)"
+            @click="(id) => { proStore.openProjectModal(id); emit('open-project', id); }"
+            @open-options="(id) => { proStore.openProjectModal(id); emit('project-options', id); }"
           />
         </transition-group>
 

@@ -2,10 +2,12 @@ import { defineStore } from 'pinia';
 import { ref, computed } from 'vue';
 import { foldText } from '../utils/text';
 
+// --- INTERFACES: SIDEBAR & PROJECTS ---
 export interface Project {
   id: number;
   title: string;
   category: string;
+  description?: string;
   icon?: string;
   isNew?: boolean;
   progress?: number;
@@ -57,6 +59,7 @@ export interface ConnectionPayload {
   pitchMessage: string;
 }
 
+// --- INTERFACES: FILTERS ---
 export interface ProFilterState {
   searchQuery: string;
   selectedDomain: string;
@@ -170,9 +173,22 @@ export const useProStore = defineStore('pro', () => {
   const pendingConnectionIds = ref<Set<number>>(new Set());
   const filters = ref<ProFilterState>(createDefaultFilters());
 
+// Stări modale & notificări proiecte
+  const isCreateProjectModalOpen = ref<boolean>(false);
+  const isAllProjectsModalOpen = ref<boolean>(false);
+  const selectedProjectId = ref<number | null>(null);
+  const proToastMessage = ref<string>('');
+
   let proDataRequestSeq = 0;
   let talentsRequestSeq = 0;
   let talentsAbortController: AbortController | null = null;
+
+  // ==========================================
+  // GETTERS
+  // ==========================================
+  const selectedProject = computed<Project | null>(() =>
+    projects.value.find((p) => p.id === selectedProjectId.value) ?? null
+  );
 
   const sortedChats = computed(() =>
     [...chats.value].sort((a, b) => {
@@ -251,7 +267,19 @@ export const useProStore = defineStore('pro', () => {
 
   const isConnecting = (profileId: number): boolean =>
     pendingConnectionIds.value.has(profileId);
-
+  
+  // ==========================================
+  // ACTIONS
+  // ==========================================
+  const triggerToast = (msg: string) => {
+    proToastMessage.value = msg;
+    setTimeout(() => {
+      if (proToastMessage.value === msg) {
+        proToastMessage.value = '';
+      }
+    }, 4000);
+  };
+  
   const fetchProData = async (force = false) => {
     if (!force && (isLoading.value || (projects.value.length > 0 && chats.value.length > 0))) {
       return;
@@ -270,12 +298,28 @@ export const useProStore = defineStore('pro', () => {
           id: 1,
           title: 'Collective Project',
           category: 'Web App',
+          description: 'Aplicație colaborativă pentru studenți cu arhitectură Vue 3, TypeScript și Quarkus.',
           icon: '💻',
           isNew: true,
-          progress: 85,
+          progress: 85
         },
-        { id: 2, title: 'AI Thesis', category: 'Research', progress: 100 },
-        { id: 3, title: 'Cliq Design', category: 'UI/UX', icon: '🎨', dueSoon: true, progress: 40 },
+        {
+          id: 2,
+          title: 'AI Thesis',
+          category: 'Research',
+          description: 'Cercetare și experimente pe modele de învățare automată și analiză geometrică.',
+          icon: '📁',
+          progress: 100
+        },
+        {
+          id: 3,
+          title: 'Cliq Design',
+          category: 'UI/UX',
+          description: 'Sistemul de design unificat pentru lentilele Date, Social și Pro.',
+          icon: '🎨',
+          dueSoon: true,
+          progress: 40
+        }
       ];
       chats.value = [
         {
@@ -323,6 +367,66 @@ export const useProStore = defineStore('pro', () => {
         isLoading.value = false;
       }
     }
+  };
+
+  // Acțiuni proiecte & modale
+  const openCreateModal = () => {
+    isCreateProjectModalOpen.value = true;
+  };
+
+  const closeCreateModal = () => {
+    isCreateProjectModalOpen.value = false;
+  };
+
+  const openProjectModal = (projectId: number) => {
+    selectedProjectId.value = projectId;
+  };
+
+  const closeProjectModal = () => {
+    selectedProjectId.value = null;
+  };
+
+  const openAllProjectsModal = () => {
+    isAllProjectsModalOpen.value = true;
+  };
+
+  const closeAllProjectsModal = () => {
+    isAllProjectsModalOpen.value = false;
+  };
+
+  const addProject = (payload: { title: string; category: string; description: string }) => {
+    const nextId = projects.value.reduce((max, p) => Math.max(max, p.id), 0) + 1;
+    projects.value.unshift({
+      id: nextId,
+      title: payload.title.trim(),
+      category: payload.category,
+      description: payload.description.trim(),
+      icon: '🚀',
+      isNew: true,
+      progress: 0
+    });
+    triggerToast(`Proiectul „${payload.title.trim()}” a fost adăugat.`);
+  };
+
+  const updateProject = (projectId: number, updates: { progress: number; dueSoon: boolean }) => {
+    const target = projects.value.find((p) => p.id === projectId);
+    if (!target) return;
+    target.progress = updates.progress;
+    target.dueSoon = updates.dueSoon;
+    if (updates.progress === 100) {
+      target.dueSoon = false;
+    }
+    triggerToast(`Progresul pentru „${target.title}” a fost actualizat la ${updates.progress}%.`);
+  };
+
+  const deleteProject = (projectId: number) => {
+    const idx = projects.value.findIndex((p) => p.id === projectId);
+    if (idx === -1) return;
+    const [removed] = projects.value.splice(idx, 1);
+    if (selectedProjectId.value === projectId) {
+      selectedProjectId.value = null;
+    }
+    triggerToast(`Proiectul „${removed.title}” a fost șters.`);
   };
 
   const markChatAction = (chatId: number) => {
@@ -477,12 +581,27 @@ export const useProStore = defineStore('pro', () => {
     pendingConnectionIds,
     filters,
 
+    
+  
+   
+    isConnecting,
+    isCreateProjectModalOpen,
+    isAllProjectsModalOpen,
+    selectedProject,
+    proToastMessage,
     sortedChats,
     activeChatsCount,
     filteredTalents,
-    isConnecting,
-
     fetchProData,
+    openCreateModal,
+    closeCreateModal,
+    openProjectModal,
+    closeProjectModal,
+    openAllProjectsModal,
+    closeAllProjectsModal,
+    addProject,
+    updateProject,
+    deleteProject,
     markChatAction,
     fetchTalents,
     sendConnection,
