@@ -1,6 +1,5 @@
-<!-- src/components/chat/NewChatModal.vue -->
 <script setup lang="ts">
-import { ref, computed, watch, nextTick, onMounted, onUnmounted } from 'vue';
+import { ref, computed, watch, nextTick, onMounted, onUnmounted, useId } from 'vue';
 import {
   X,
   Search,
@@ -16,7 +15,11 @@ import {
 } from 'lucide-vue-next';
 import AppTooltip from '../ui/AppTooltip.vue';
 import { getAvatarInitials, getAvatarTone } from '../../utils/avatar';
+import { acquireScrollLock, releaseScrollLock } from '../../utils/dom';
 import { getLensTheme } from '../../utils/lensTheme';
+import { getPresenceDotClass } from '../../utils/presence';
+import { foldText } from '../../utils/text';
+import { sanitizeSafeUrl } from '../../utils/url';
 import type { ConnectionStatus } from './ChatHeader.vue';
 import type { ChatEntityId, ChatLens, ChatPresenceStatus } from '../../types/chat';
 
@@ -146,9 +149,7 @@ const DEFAULT_LABELS: NewChatModalLabels = {
 export interface NewChatModalProps {
   open: boolean;
   activeLens: ChatLens;
-  /** Lista reală de contacte (din Pinia / API) */
   contacts?: ChatContact[];
-  /** Hartă contactId (sau username normalizat) -> chatId pentru deduplicarea chat-urilor 1-la-1 */
   existingDirectChatMap?: Record<string, ChatEntityId>;
   isLoading?: boolean;
   isSubmitting?: boolean;
@@ -172,8 +173,6 @@ const SEARCH_DEBOUNCE_MS = 250;
 const FOCUSABLE_SELECTOR =
   'button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])';
 
-let modalInstanceSeq = 0;
-
 const props = withDefaults(defineProps<NewChatModalProps>(), {
   contacts: () => [],
   existingDirectChatMap: () => ({}),
@@ -195,13 +194,13 @@ const emit = defineEmits<{
   create: [payload: CreateChatPayload];
 }>();
 
-const instanceId = ++modalInstanceSeq;
-const titleId = `new-chat-modal-title-${instanceId}`;
-const directTabId = `new-chat-tab-direct-${instanceId}`;
-const groupTabId = `new-chat-tab-group-${instanceId}`;
-const tabpanelId = `new-chat-tabpanel-${instanceId}`;
-const listboxId = `new-chat-contacts-${instanceId}`;
-const getOptionId = (index: number) => `new-chat-contact-opt-${instanceId}-${index}`;
+const generatedId = useId();
+const titleId = `new-chat-modal-title-${generatedId}`;
+const directTabId = `new-chat-tab-direct-${generatedId}`;
+const groupTabId = `new-chat-tab-group-${generatedId}`;
+const tabpanelId = `new-chat-tabpanel-${generatedId}`;
+const listboxId = `new-chat-contacts-${generatedId}`;
+const getOptionId = (index: number) => `new-chat-contact-opt-${generatedId}-${index}`;
 
 const t = computed<NewChatModalLabels>(() => ({
   ...DEFAULT_LABELS,
@@ -212,57 +211,9 @@ const lensTheme = computed(() => getLensTheme(props.activeLens));
 const supportsGroupMode = computed(() => props.activeLens !== 'DATE');
 const isConnected = computed(() => props.connectionStatus === 'connected');
 
-// ==========================================
-// 1. HELPERE URL, DIACRITICE & SCROLL LOCK (Ref-counted)
-// ==========================================
-const normalizeUrl = (raw?: string | null): string | null => {
-  const trimmed = raw?.trim();
-  if (!trimmed || /[\u0000-\u001F\u007F]/.test(trimmed)) return null;
-  if (trimmed.startsWith('/') && !trimmed.startsWith('//')) return trimmed;
-  try {
-    const parsed = new URL(trimmed);
-    const protocol = parsed.protocol.toLowerCase();
-    if (protocol === 'https:' || protocol === 'http:') return parsed.href;
-    if (protocol === 'blob:') return trimmed;
-    return null;
-  } catch {
-    return null;
-  }
-};
+const getSafeAvatarUrl = (raw?: string | null): string | null =>
+  sanitizeSafeUrl(raw, { allowBlob: true, allowRelative: true });
 
-const foldText = (value: string): string =>
-  value
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .toLowerCase();
-
-const acquireScrollLock = () => {
-  if (typeof document === 'undefined') return;
-  const body = document.body;
-  const count = Number(body.dataset.scrollLockCount ?? '0');
-  if (count === 0) {
-    body.dataset.scrollLockPrevOverflow = body.style.overflow;
-    body.style.overflow = 'hidden';
-  }
-  body.dataset.scrollLockCount = String(count + 1);
-};
-
-const releaseScrollLock = () => {
-  if (typeof document === 'undefined') return;
-  const body = document.body;
-  const count = Math.max(0, Number(body.dataset.scrollLockCount ?? '0') - 1);
-  if (count === 0) {
-    body.style.overflow = body.dataset.scrollLockPrevOverflow ?? '';
-    delete body.dataset.scrollLockCount;
-    delete body.dataset.scrollLockPrevOverflow;
-  } else {
-    body.dataset.scrollLockCount = String(count);
-  }
-};
-
-// ==========================================
-// 2. STATE LOCAL, LIFECYCLE & FOCUS RESTORE
-// ==========================================
 const mode = ref<'direct' | 'group'>('direct');
 const searchQuery = ref('');
 const activeIndex = ref(0);
@@ -374,6 +325,12 @@ const deactivateModal = (restoreFocus: boolean) => {
   }
 };
 
+const onModalAfterLeave = () => {
+  if (!props.open && !isModalActive) {
+    resetState();
+  }
+};
+
 watch(
   () => props.open,
   (isOpen) => {
@@ -403,7 +360,6 @@ watch(
   }
 );
 
-// Debounced @search (ignorat pe reset intern)
 watch(searchQuery, (val) => {
   clearSearchTimer();
   if (!props.open || isResetting) return;
@@ -411,24 +367,20 @@ watch(searchQuery, (val) => {
   searchDebounceTimer = setTimeout(() => {
     emit('search', trimmed);
     if (!props.isLoading) {
-      pushLiveAnnouncement(t.value.resultsAnnouncement(filteredContacts.value.length));
+      void pushLiveAnnouncement(t.value.resultsAnnouncement(filteredContacts.value.length));
     }
   }, SEARCH_DEBOUNCE_MS);
 });
 
-// Anunț actualizat și după ce se încheie o căutare asincronă din backend
 watch(
   () => props.isLoading,
   (loading, wasLoading) => {
     if (!loading && wasLoading && props.open && searchQuery.value.trim()) {
-      pushLiveAnnouncement(t.value.resultsAnnouncement(filteredContacts.value.length));
+      void pushLiveAnnouncement(t.value.resultsAnnouncement(filteredContacts.value.length));
     }
   }
 );
 
-// ==========================================
-// 3. DEDUPLICARE, AVATARE & FILTRARE FĂRĂ DIACRITICE
-// ==========================================
 const uniqueContacts = computed<ChatContact[]>(() => {
   const seen = new Set<string>();
   const result: ChatContact[] = [];
@@ -441,7 +393,6 @@ const uniqueContacts = computed<ChatContact[]>(() => {
   return result;
 });
 
-// Deduplicare strict pe ID sau username normalizat (fără coliziuni pe nume)
 const getExistingChatId = (contact: ChatContact): ChatEntityId | null => {
   const map = props.existingDirectChatMap;
   if (!map) return null;
@@ -449,7 +400,7 @@ const getExistingChatId = (contact: ChatContact): ChatEntityId | null => {
   const byId = map[String(contact.id)];
   if (byId !== undefined) return byId;
 
-  const cleanUsername = contact.username.trim().replace(/^@/, '').toLowerCase();
+  const cleanUsername = contact.username.trim().replace(/^@+/, '').toLowerCase();
   if (!cleanUsername) return null;
 
   const byUsername = map[cleanUsername];
@@ -460,6 +411,19 @@ const getExistingChatId = (contact: ChatContact): ChatEntityId | null => {
 
   return null;
 };
+
+watch(
+  () => props.existingDirectChatMap,
+  () => {
+    if (
+      selectedDirectContact.value &&
+      getExistingChatId(selectedDirectContact.value) !== null
+    ) {
+      selectedDirectContact.value = null;
+    }
+  },
+  { deep: true }
+);
 
 const foldedQuery = computed(() => foldText(searchQuery.value.trim()));
 
@@ -483,18 +447,22 @@ watch(filteredContacts, (list) => {
   }
 });
 
+const isListboxExpanded = computed(
+  () => !props.isLoading && filteredContacts.value.length > 0
+);
+
 const activeOptionId = computed(() => {
-  if (props.isLoading || filteredContacts.value.length === 0 || activeIndex.value < 0) {
+  if (!isListboxExpanded.value || activeIndex.value < 0) {
     return undefined;
   }
   return getOptionId(activeIndex.value);
 });
 
 const getAvatarKey = (contact: ChatContact) =>
-  `${String(contact.id)}:${normalizeUrl(contact.avatarUrl) ?? ''}`;
+  `${String(contact.id)}:${getSafeAvatarUrl(contact.avatarUrl) ?? ''}`;
 
 const hasValidAvatar = (contact: ChatContact): boolean => {
-  const url = normalizeUrl(contact.avatarUrl);
+  const url = getSafeAvatarUrl(contact.avatarUrl);
   return Boolean(url) && !failedAvatars.value.has(getAvatarKey(contact));
 };
 
@@ -513,24 +481,9 @@ const isDirectSelected = (contactId: ChatEntityId): boolean =>
   selectedDirectContact.value !== null &&
   String(selectedDirectContact.value.id) === String(contactId);
 
-const statusDotClass = (status?: ContactStatus | null): string => {
-  if (!isConnected.value) return 'bg-slate-600';
-  switch (status) {
-    case 'online':
-      return 'bg-emerald-500';
-    case 'away':
-      return 'bg-amber-400';
-    case 'busy':
-    case 'dnd':
-      return 'bg-rose-500';
-    default:
-      return 'bg-slate-600';
-  }
-};
+const statusDotClass = (status?: ContactStatus | null): string =>
+  getPresenceDotClass(status, isConnected.value, 'bg-slate-600');
 
-// ==========================================
-// 4. ACȚIUNI SELECȚIE, AVATAR & SUBMIT
-// ==========================================
 const switchMode = (nextMode: 'direct' | 'group') => {
   if (props.isSubmitting) return;
   if (nextMode === 'group' && !supportsGroupMode.value) return;
@@ -538,6 +491,7 @@ const switchMode = (nextMode: 'direct' | 'group') => {
   localError.value = null;
   activeIndex.value = filteredContacts.value.length > 0 ? 0 : -1;
   nextTick(() => {
+    if (isUnmounted) return;
     if (nextMode === 'group' && !groupName.value.trim()) {
       groupNameInputRef.value?.focus();
     } else {
@@ -547,24 +501,39 @@ const switchMode = (nextMode: 'direct' | 'group') => {
 };
 
 const onModeTabKeyDown = (event: KeyboardEvent) => {
-  if (!supportsGroupMode.value || props.isSubmitting) return;
+  if (
+    !supportsGroupMode.value ||
+    props.isSubmitting ||
+    event.altKey ||
+    event.ctrlKey ||
+    event.metaKey ||
+    event.shiftKey
+  ) {
+    return;
+  }
+
   if (event.key === 'ArrowRight' || event.key === 'ArrowLeft') {
     event.preventDefault();
     const next = mode.value === 'direct' ? 'group' : 'direct';
     mode.value = next;
     localError.value = null;
     nextTick(() => {
+      if (isUnmounted) return;
       if (next === 'direct') directTabRef.value?.focus();
       else groupTabRef.value?.focus();
     });
   } else if (event.key === 'Home') {
     event.preventDefault();
     mode.value = 'direct';
-    nextTick(() => directTabRef.value?.focus());
+    nextTick(() => {
+      if (!isUnmounted) directTabRef.value?.focus();
+    });
   } else if (event.key === 'End') {
     event.preventDefault();
     mode.value = 'group';
-    nextTick(() => groupTabRef.value?.focus());
+    nextTick(() => {
+      if (!isUnmounted) groupTabRef.value?.focus();
+    });
   }
 };
 
@@ -583,7 +552,9 @@ const handleContactClick = (contact: ChatContact) => {
       selectedDirectContact.value = null;
     } else {
       selectedDirectContact.value = contact;
-      nextTick(() => firstMessageInputRef.value?.focus());
+      nextTick(() => {
+        if (!isUnmounted) firstMessageInputRef.value?.focus();
+      });
     }
     return;
   }
@@ -613,7 +584,9 @@ const removeGroupMember = (contactId: ChatEntityId) => {
 const clearDirectSelection = () => {
   if (props.isSubmitting) return;
   selectedDirectContact.value = null;
-  nextTick(() => searchInputRef.value?.focus());
+  nextTick(() => {
+    if (!isUnmounted) searchInputRef.value?.focus();
+  });
 };
 
 const handleGroupAvatarChange = (e: Event) => {
@@ -674,6 +647,12 @@ const handleSubmit = () => {
   const trimmedMessage = initialMessage.value.trim() || undefined;
 
   if (mode.value === 'direct' && selectedDirectContact.value) {
+    const existingId = getExistingChatId(selectedDirectContact.value);
+    if (existingId !== null) {
+      emit('open-existing', existingId);
+      return;
+    }
+
     emit('create', {
       mode: 'direct',
       contact: selectedDirectContact.value,
@@ -698,9 +677,6 @@ const handleClose = () => {
   emit('close');
 };
 
-// ==========================================
-// 5. NAVIGARE TASTATURĂ (IME-safe), ANTI-MOUSE-STEAL & FOCUS TRAP
-// ==========================================
 const scrollActiveRowIntoView = () => {
   nextTick(() => {
     const container = listContainerRef.value;
@@ -720,7 +696,7 @@ const onContactPointerMove = (index: number, event: PointerEvent) => {
 };
 
 const handleGroupNameKeyDown = (e: KeyboardEvent) => {
-  if (e.isComposing || e.keyCode === 229) return;
+  if (e.isComposing || e.key === 'Process') return;
   if (e.key !== 'Enter') return;
   e.preventDefault();
   if (canSubmit.value) {
@@ -731,7 +707,7 @@ const handleGroupNameKeyDown = (e: KeyboardEvent) => {
 };
 
 const handleFirstMessageKeyDown = (e: KeyboardEvent) => {
-  if (e.isComposing || e.keyCode === 229) return;
+  if (e.isComposing || e.key === 'Process') return;
   if (e.key === 'Enter') {
     e.preventDefault();
     handleSubmit();
@@ -739,7 +715,7 @@ const handleFirstMessageKeyDown = (e: KeyboardEvent) => {
 };
 
 const handleSearchKeyDown = (e: KeyboardEvent) => {
-  if (e.isComposing || e.keyCode === 229 || props.isSubmitting) return;
+  if (e.isComposing || e.key === 'Process' || props.isSubmitting) return;
   const total = filteredContacts.value.length;
 
   if (e.key === 'ArrowDown' && total > 0) {
@@ -754,7 +730,7 @@ const handleSearchKeyDown = (e: KeyboardEvent) => {
     e.preventDefault();
     const target = filteredContacts.value[activeIndex.value];
     if (target) handleContactClick(target);
-  } else if (e.key === 'Backspace' && searchQuery.value === '') {
+  } else if (e.key === 'Backspace' && !e.repeat && searchQuery.value === '') {
     if (mode.value === 'group' && selectedGroupMembers.value.length > 0) {
       selectedGroupMembers.value.pop();
     } else if (mode.value === 'direct' && selectedDirectContact.value) {
@@ -764,9 +740,10 @@ const handleSearchKeyDown = (e: KeyboardEvent) => {
 };
 
 const handleDialogKeyDown = (e: KeyboardEvent) => {
-  if (!isModalActive || e.defaultPrevented) return;
+  if (!isModalActive || e.defaultPrevented || e.isComposing || e.key === 'Process') return;
 
   if (e.key === 'Escape') {
+    if (e.repeat) return;
     e.preventDefault();
     e.stopPropagation();
     handleClose();
@@ -826,7 +803,7 @@ onUnmounted(() => {
 
 <template>
   <Teleport to="body">
-    <transition name="modal-fade">
+    <transition name="modal-fade" @after-leave="onModalAfterLeave">
       <div
         v-if="open"
         role="dialog"
@@ -839,7 +816,6 @@ onUnmounted(() => {
           ref="dialogPanelRef"
           class="w-full max-w-lg bg-slate-900 border border-white/10 rounded-2xl shadow-2xl flex flex-col max-h-[88vh] overflow-hidden"
         >
-          <!-- HEADER -->
           <div class="relative z-20 flex items-center justify-between px-5 py-4 border-b border-white/10 shrink-0">
             <div class="flex items-center gap-2.5 min-w-0">
               <div
@@ -878,7 +854,6 @@ onUnmounted(() => {
             </AppTooltip>
           </div>
 
-          <!-- TABS MOD (Ascunse automat pe DATE, navigare cu ArrowLeft/ArrowRight) -->
           <div v-if="supportsGroupMode" class="px-5 pt-3.5 shrink-0">
             <div
               role="tablist"
@@ -939,17 +914,14 @@ onUnmounted(() => {
             </div>
           </div>
 
-          <!-- CONȚINUT TABPANEL (legat de tablist când supportsGroupMode e activ) -->
           <div
             :id="tabpanelId"
             :role="supportsGroupMode ? 'tabpanel' : undefined"
             :aria-labelledby="supportsGroupMode ? (mode === 'direct' ? directTabId : groupTabId) : undefined"
             class="flex-1 min-h-0 flex flex-col"
           >
-            <!-- ZONA DETALII GRUP (Avatar + Nume) -->
             <div v-if="mode === 'group'" class="px-5 pt-3.5 shrink-0">
               <div class="flex items-center gap-3">
-                <!-- Uploader Avatar Grup -->
                 <div class="relative shrink-0">
                   <input
                     ref="avatarInputRef"
@@ -994,19 +966,19 @@ onUnmounted(() => {
                   </button>
                 </div>
 
-                <!-- Input Nume Grup -->
                 <div class="flex-1 min-w-0">
                   <div class="relative">
                     <input
                       ref="groupNameInputRef"
                       v-model="groupName"
                       type="text"
+                      autocomplete="off"
                       :disabled="isSubmitting"
                       :maxlength="maxGroupNameLength"
                       :placeholder="t.groupNamePlaceholder"
                       :aria-label="t.groupNameAriaLabel"
                       @keydown="handleGroupNameKeyDown"
-                      class="w-full bg-slate-950/70 border border-white/10 rounded-xl px-3.5 py-2.5 pr-12 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:ring-2 transition-all disabled:opacity-50"
+                      class="w-full bg-slate-950/70 border border-white/10 rounded-xl px-3.5 py-2.5 pr-12 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:ring-2 transition-all disabled:opacity-50 disabled:cursor-not-allowed"
                       :class="lensTheme.ring"
                     />
                     <span
@@ -1020,7 +992,6 @@ onUnmounted(() => {
               </div>
             </div>
 
-            <!-- CHIPS MEMBRI SELECTAȚI (Group) -->
             <div
               v-if="mode === 'group' && selectedGroupMembers.length > 0"
               class="px-5 pt-3 shrink-0"
@@ -1043,7 +1014,7 @@ onUnmounted(() => {
                   <span class="w-4 h-4 rounded-full overflow-hidden bg-slate-800 flex items-center justify-center text-[8px] font-bold shrink-0">
                     <img
                       v-if="hasValidAvatar(member)"
-                      :src="normalizeUrl(member.avatarUrl) ?? ''"
+                      :src="getSafeAvatarUrl(member.avatarUrl) ?? ''"
                       referrerpolicy="no-referrer"
                       @error="markAvatarFailed(member)"
                       alt=""
@@ -1065,7 +1036,6 @@ onUnmounted(() => {
               </div>
             </div>
 
-            <!-- CĂUTARE CONTACTE (ARIA Combobox legat de Listbox) -->
             <div class="px-5 pt-3.5 pb-2 shrink-0">
               <div class="relative">
                 <Search
@@ -1077,16 +1047,17 @@ onUnmounted(() => {
                   ref="searchInputRef"
                   v-model="searchQuery"
                   type="text"
+                  autocomplete="off"
                   role="combobox"
                   aria-autocomplete="list"
-                  aria-expanded="true"
+                  :aria-expanded="isListboxExpanded"
                   :aria-controls="listboxId"
                   :aria-activedescendant="activeOptionId"
                   :disabled="isSubmitting"
                   :placeholder="t.searchPlaceholder"
                   :aria-label="t.searchAriaLabel"
                   @keydown="handleSearchKeyDown"
-                  class="w-full bg-slate-950/70 border border-white/10 rounded-xl py-2.5 pl-10 pr-10 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:ring-2 transition-all disabled:opacity-50"
+                  class="w-full bg-slate-950/70 border border-white/10 rounded-xl py-2.5 pl-10 pr-10 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:ring-2 transition-all disabled:opacity-50 disabled:cursor-not-allowed"
                   :class="lensTheme.ring"
                 />
                 <button
@@ -1105,7 +1076,6 @@ onUnmounted(() => {
               </span>
             </div>
 
-            <!-- BANNER EROARE INLINE -->
             <div
               v-if="displayedError"
               role="alert"
@@ -1115,7 +1085,6 @@ onUnmounted(() => {
               <span>{{ displayedError }}</span>
             </div>
 
-            <!-- LISTA DE CONTACTE -->
             <div
               :id="listboxId"
               ref="listContainerRef"
@@ -1125,7 +1094,6 @@ onUnmounted(() => {
               :aria-multiselectable="mode === 'group'"
               :aria-busy="isLoading"
             >
-              <!-- Loading Skeleton -->
               <template v-if="isLoading">
                 <div
                   v-for="n in 3"
@@ -1140,7 +1108,6 @@ onUnmounted(() => {
                 </div>
               </template>
 
-              <!-- Empty State -->
               <div
                 v-else-if="filteredContacts.length === 0"
                 class="py-10 px-4 flex flex-col items-center text-center gap-2 text-xs text-slate-400"
@@ -1171,7 +1138,6 @@ onUnmounted(() => {
                 </template>
               </div>
 
-              <!-- Contact Rows -->
               <button
                 v-else
                 v-for="(contact, idx) in filteredContacts"
@@ -1195,7 +1161,6 @@ onUnmounted(() => {
                     : 'border-transparent hover:bg-slate-800/60'
                 "
               >
-                <!-- Avatar + Status -->
                 <div class="relative shrink-0">
                   <div
                     class="w-10 h-10 rounded-full overflow-hidden border flex items-center justify-center text-xs font-semibold"
@@ -1208,7 +1173,7 @@ onUnmounted(() => {
                     <img
                       v-if="hasValidAvatar(contact)"
                       :key="getAvatarKey(contact)"
-                      :src="normalizeUrl(contact.avatarUrl) ?? ''"
+                      :src="getSafeAvatarUrl(contact.avatarUrl) ?? ''"
                       referrerpolicy="no-referrer"
                       loading="lazy"
                       decoding="async"
@@ -1223,13 +1188,12 @@ onUnmounted(() => {
                   </div>
                   <span
                     v-if="contact.status"
-                    class="absolute bottom-0 right-0 w-2.5 h-2.5 rounded-full border-2 border-slate-900 transition-colors duration-300"
+                    class="absolute bottom-0 right-0 w-2.5 h-2.5 rounded-full border-2 border-slate-900 transition-colors duration-300 motion-reduce:transition-none"
                     :class="statusDotClass(contact.status)"
                     aria-hidden="true"
                   />
                 </div>
 
-                <!-- Info Contact -->
                 <div class="flex-1 min-w-0">
                   <div class="flex items-center gap-1.5">
                     <span class="text-xs font-semibold text-white truncate">{{ contact.name }}</span>
@@ -1249,7 +1213,6 @@ onUnmounted(() => {
                   </p>
                 </div>
 
-                <!-- Indicator dreapta -->
                 <div class="shrink-0">
                   <template v-if="mode === 'direct'">
                     <span
@@ -1284,7 +1247,6 @@ onUnmounted(() => {
               </button>
             </div>
 
-            <!-- DESTINATAR DIRECT + MESAJ OPȚIONAL DE ÎNCEPUT -->
             <div
               v-if="
                 (mode === 'direct' && selectedDirectContact) ||
@@ -1304,7 +1266,7 @@ onUnmounted(() => {
                   <span class="w-4 h-4 rounded-full overflow-hidden bg-slate-800 flex items-center justify-center text-[8px] font-bold shrink-0">
                     <img
                       v-if="hasValidAvatar(selectedDirectContact)"
-                      :src="normalizeUrl(selectedDirectContact.avatarUrl) ?? ''"
+                      :src="getSafeAvatarUrl(selectedDirectContact.avatarUrl) ?? ''"
                       referrerpolicy="no-referrer"
                       @error="markAvatarFailed(selectedDirectContact)"
                       alt=""
@@ -1331,18 +1293,18 @@ onUnmounted(() => {
                 ref="firstMessageInputRef"
                 v-model="initialMessage"
                 type="text"
+                autocomplete="off"
                 :maxlength="maxInitialMessageLength"
                 :disabled="isSubmitting"
                 :placeholder="t.firstMessagePlaceholder"
                 :aria-label="t.firstMessageAriaLabel"
                 @keydown="handleFirstMessageKeyDown"
-                class="w-full bg-slate-900 border border-white/10 rounded-xl px-3.5 py-2 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:ring-2 transition-all disabled:opacity-50"
+                class="w-full bg-slate-900 border border-white/10 rounded-xl px-3.5 py-2 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:ring-2 transition-all disabled:opacity-50 disabled:cursor-not-allowed"
                 :class="lensTheme.ring"
               />
             </div>
           </div>
 
-          <!-- FOOTER -->
           <div
             class="px-5 py-3.5 border-t border-white/10 bg-slate-900/95 flex items-center justify-between gap-3 shrink-0"
           >
@@ -1375,7 +1337,7 @@ onUnmounted(() => {
                   type="button"
                   :aria-disabled="!canSubmit ? 'true' : undefined"
                   @click="handleSubmit"
-                  class="inline-flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-semibold text-white shadow-lg transition-all outline-none focus-visible:ring-2 focus-visible:ring-white/60"
+                  class="inline-flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-semibold text-white shadow-lg transition-all motion-reduce:transition-none motion-reduce:transform-none outline-none focus-visible:ring-2 focus-visible:ring-white/60"
                   :class="[
                     lensTheme.bg,
                     canSubmit
@@ -1415,5 +1377,12 @@ onUnmounted(() => {
 .modal-fade-enter-from,
 .modal-fade-leave-to {
   opacity: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .modal-fade-enter-active,
+  .modal-fade-leave-active {
+    transition: none;
+  }
 }
 </style>

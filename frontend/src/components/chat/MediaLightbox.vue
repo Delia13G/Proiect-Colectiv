@@ -1,4 +1,3 @@
-<!-- src/components/chat/MediaLightbox.vue -->
 <script setup lang="ts">
 import { ref, computed, watch, nextTick, onMounted, onUnmounted } from 'vue';
 import {
@@ -13,6 +12,8 @@ import {
   Loader2,
 } from 'lucide-vue-next';
 import AppTooltip from '../ui/AppTooltip.vue';
+import { acquireScrollLock, releaseScrollLock } from '../../utils/dom';
+import { sanitizeSafeUrl } from '../../utils/url';
 
 export interface MediaLightboxItem {
   id: string | number;
@@ -79,54 +80,15 @@ const t = computed<MediaLightboxLabels>(() => ({
   ...props.labels,
 }));
 
-const sanitizeMediaUrl = (raw?: string | null): string | null => {
-  const trimmed = raw?.trim();
-  if (!trimmed || /[\u0000-\u001F\u007F]/.test(trimmed)) return null;
-  if (trimmed.startsWith('/') && !trimmed.startsWith('//')) return trimmed;
-
-  try {
-    const parsed = new URL(trimmed);
-    const protocol = parsed.protocol.toLowerCase();
-    if (protocol === 'https:' || protocol === 'http:') return parsed.href;
-    if (protocol === 'blob:') return trimmed;
-    return null;
-  } catch {
-    return null;
-  }
-};
-
-// Blocare scroll sigură pentru modale/drawere suprapuse (ref-counted pe document.body)
-const acquireScrollLock = () => {
-  if (typeof document === 'undefined') return;
-  const body = document.body;
-  const count = Number(body.dataset.scrollLockCount ?? '0');
-  if (count === 0) {
-    body.dataset.scrollLockPrevOverflow = body.style.overflow;
-    body.style.overflow = 'hidden';
-  }
-  body.dataset.scrollLockCount = String(count + 1);
-};
-
-const releaseScrollLock = () => {
-  if (typeof document === 'undefined') return;
-  const body = document.body;
-  const count = Math.max(0, Number(body.dataset.scrollLockCount ?? '0') - 1);
-  if (count === 0) {
-    body.style.overflow = body.dataset.scrollLockPrevOverflow ?? '';
-    delete body.dataset.scrollLockCount;
-    delete body.dataset.scrollLockPrevOverflow;
-  } else {
-    body.dataset.scrollLockCount = String(count);
-  }
-};
-
 const currentItem = computed<MediaLightboxItem | null>(() => {
   if (props.activeIndex === null) return null;
   return props.items[props.activeIndex] ?? null;
 });
 
 const isOpen = computed(() => props.activeIndex !== null && currentItem.value !== null);
-const safeSrc = computed(() => sanitizeMediaUrl(currentItem.value?.src));
+const safeSrc = computed(() =>
+  sanitizeSafeUrl(currentItem.value?.src, { allowBlob: true, allowRelative: true })
+);
 const canNavigate = computed(() => props.items.length > 1);
 
 const dialogRef = ref<HTMLElement | null>(null);
@@ -231,7 +193,6 @@ const handleJumpToMessage = () => {
   emit('jump-to-message', msgId);
 };
 
-// Swipe stânga/dreapta pe touch (anulat automat la pinch-zoom cu 2+ degete)
 let touchStartX = 0;
 let touchStartY = 0;
 let isTrackingTouch = false;
@@ -269,7 +230,6 @@ const onTouchEnd = (event: TouchEvent) => {
   }
 };
 
-// Focus trap complet + navigare din tastatură (fără conflicte cu shortcut-urile browserului)
 const getFocusableElements = (): HTMLElement[] => {
   const root = dialogRef.value;
   if (!root) return [];
@@ -281,25 +241,41 @@ const getFocusableElements = (): HTMLElement[] => {
 };
 
 const onWindowKeyDown = (event: KeyboardEvent) => {
-  if (!isOpen.value || event.defaultPrevented) return;
+  if (!isOpen.value || event.defaultPrevented || event.isComposing || event.key === 'Process') {
+    return;
+  }
 
   if (event.key === 'Escape') {
+    if (event.repeat) return;
     event.preventDefault();
     event.stopPropagation();
     close();
     return;
   }
 
-  if (
-    !event.metaKey &&
-    !event.ctrlKey &&
-    !event.altKey &&
-    (event.key === 'ArrowLeft' || event.key === 'ArrowRight')
-  ) {
-    event.preventDefault();
-    if (event.key === 'ArrowLeft') showPrev();
-    else showNext();
-    return;
+  const hasModifiers = event.metaKey || event.ctrlKey || event.altKey || event.shiftKey;
+
+  if (!hasModifiers && canNavigate.value) {
+    if (event.key === 'ArrowLeft') {
+      event.preventDefault();
+      showPrev();
+      return;
+    }
+    if (event.key === 'ArrowRight') {
+      event.preventDefault();
+      showNext();
+      return;
+    }
+    if (event.key === 'Home') {
+      event.preventDefault();
+      emit('update:activeIndex', 0);
+      return;
+    }
+    if (event.key === 'End') {
+      event.preventDefault();
+      emit('update:activeIndex', props.items.length - 1);
+      return;
+    }
   }
 
   if (event.key === 'Tab') {
@@ -370,7 +346,6 @@ const deactivateLightbox = (restoreFocus: boolean) => {
   }
 };
 
-// Ajustare index dacă lista se micșorează în timp ce Lightbox-ul e deschis
 watch(
   () => props.items.length,
   (len) => {
@@ -434,7 +409,6 @@ onUnmounted(() => {
           {{ livePositionAnnouncement }}
         </span>
 
-        <!-- Top Bar -->
         <div
           class="absolute top-3 md:top-4 inset-x-3 md:inset-x-5 flex items-center justify-between gap-2 pointer-events-none z-20"
         >
@@ -525,7 +499,6 @@ onUnmounted(() => {
           </div>
         </div>
 
-        <!-- Prev / Next -->
         <button
           v-if="canNavigate"
           type="button"
@@ -536,7 +509,6 @@ onUnmounted(() => {
           <ChevronLeft :size="22" aria-hidden="true" />
         </button>
 
-        <!-- Container Imagine (m-auto permite scroll pe toate 4 laturile la zoom 2x) -->
         <div
           @click.self="close"
           class="relative flex w-full flex-1 min-h-0 mt-12"
@@ -570,7 +542,7 @@ onUnmounted(() => {
             @error="imageState = 'error'"
             @click="toggleZoom"
             :style="isZoomed && zoomedWidth ? { width: `${zoomedWidth}px` } : undefined"
-            class="m-auto rounded-2xl object-contain shadow-2xl border border-white/10 transition-opacity duration-200 shrink-0"
+            class="m-auto rounded-2xl object-contain shadow-2xl border border-white/10 transition-opacity duration-200 motion-reduce:transition-none shrink-0"
             :class="[
               imageState === 'loaded' ? 'opacity-100' : 'opacity-0',
               isZoomed
@@ -590,7 +562,6 @@ onUnmounted(() => {
           <ChevronRight :size="22" aria-hidden="true" />
         </button>
 
-        <!-- Footer: Metadata mobil + Caption -->
         <div
           v-if="currentItem.caption || currentItem.senderName || formattedTimestamp"
           class="mt-3 flex flex-col items-center gap-1.5 max-w-2xl z-20"
@@ -626,5 +597,12 @@ onUnmounted(() => {
 .lightbox-fade-enter-from,
 .lightbox-fade-leave-to {
   opacity: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .lightbox-fade-enter-active,
+  .lightbox-fade-leave-active {
+    transition: none;
+  }
 }
 </style>

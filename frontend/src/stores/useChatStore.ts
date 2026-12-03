@@ -1,38 +1,30 @@
-// frontend/src/stores/useChatStore.ts
 import { defineStore } from 'pinia';
 import { ref } from 'vue';
-import type {
-  ChatListItem,
-  ChatMessagePreviewKind,
-} from '../components/chat/ChatListView.vue';
-import type {
-  ChatHeaderCallControls,
-  ConnectionStatus,
-} from '../components/chat/ChatHeader.vue';
-import type {
-  ChatEditPayload,
-  ChatSendPayload,
-} from '../components/chat/ChatInput.vue';
-import type { GroupHeaderSubject } from '../components/chat/GroupChatHeader.vue';
-import type {
-  ChatContact,
-  CreateChatPayload,
-} from '../components/chat/NewChatModal.vue';
-import type {
-  ChatProfileDetails,
-  SharedFileItem,
-} from '../components/chat/ChatProfilePanel.vue';
-import type { MediaLightboxItem } from '../components/chat/MediaLightbox.vue';
 import { useChatDrafts } from '../composables/useChatDrafts';
+import { foldText } from '../utils/text';
+import { sanitizeSafeUrl } from '../utils/url';
 import type {
+  ChatCallControls,
+  ChatCallMode,
+  ChatConnectionStatus,
+  ChatContact,
+  ChatEditPayload,
   ChatEntityId,
+  ChatGroupSubject,
   ChatLens,
+  ChatListItem,
+  ChatMediaItem,
   ChatMessage,
   ChatMessageAttachment,
+  ChatMessagePreviewKind,
+  ChatProfileDetails,
+  ChatSendPayload,
+  ChatSharedFileItem,
   ChatUser,
+  CreateChatPayload,
 } from '../types/chat';
 
-export type CallMode = 'voice' | 'video';
+export type CallMode = ChatCallMode;
 
 export interface ActiveCallRecord {
   chatKey: string;
@@ -67,7 +59,7 @@ const formatFileMeta = (fileName: string, fileSize?: number | string): string =>
     ? (fileName.split('.').pop() ?? 'FILE').slice(0, 6).toUpperCase()
     : 'FILE';
   let sizeLabel = '';
-  if (typeof fileSize === 'number' && Number.isFinite(fileSize)) {
+  if (typeof fileSize === 'number' && Number.isFinite(fileSize) && fileSize >= 0) {
     sizeLabel =
       fileSize < 1024
         ? `${fileSize} B`
@@ -128,21 +120,20 @@ const resolveMessagePreview = (
 };
 
 const slugifyUsername = (name: string): string =>
-  name
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .toLowerCase()
+  foldText(name)
     .replace(/[^a-z0-9]+/g, '.')
     .replace(/^\.|\.$/g, '');
 
-let isNetworkBound = false;
+const sanitizeUnreadCount = (value: number | undefined): number =>
+  typeof value === 'number' && Number.isFinite(value) && value > 0
+    ? Math.floor(value)
+    : 0;
+
+let detachNetworkListeners: (() => void) | null = null;
 
 export const useChatStore = defineStore('chat', () => {
   const { clearDraft } = useChatDrafts();
 
-  // ==========================================
-  // 1. UTILIZATOR CURENT & STARE CONEXIUNE
-  // ==========================================
   const currentUserId = ref<string>('me');
   const currentUserName = ref<string>('Andrei');
   const currentUsername = ref<string>('andrei');
@@ -150,23 +141,26 @@ export const useChatStore = defineStore('chat', () => {
     'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=100&auto=format&fit=crop&q=80'
   );
 
-  const connectionStatus = ref<ConnectionStatus>(
+  const connectionStatus = ref<ChatConnectionStatus>(
     typeof navigator !== 'undefined' && navigator.onLine === false ? 'offline' : 'connected'
   );
 
-  if (!isNetworkBound && typeof window !== 'undefined') {
-    isNetworkBound = true;
-    window.addEventListener('online', () => {
+  if (typeof window !== 'undefined') {
+    detachNetworkListeners?.();
+    const handleOnline = () => {
       connectionStatus.value = 'connected';
-    });
-    window.addEventListener('offline', () => {
+    };
+    const handleOffline = () => {
       connectionStatus.value = 'offline';
-    });
+    };
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    detachNetworkListeners = () => {
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+    };
   }
 
-  // ==========================================
-  // 2. CONTACTE PE LENS (Partajate: NewChatModal & Add Member)
-  // ==========================================
   const contactsByLens = ref<Record<ChatLens, ChatContact[]>>({
     PRO: [
       {
@@ -265,9 +259,6 @@ export const useChatStore = defineStore('chat', () => {
     ],
   });
 
-  // ==========================================
-  // 3. CONVERSAȚII PE LENS (cu lastMessageAt real pentru sortare/formatare)
-  // ==========================================
   const seedNow = Date.now();
   const oneMin = 60_000;
   const oneDay = 24 * 60 * oneMin;
@@ -331,9 +322,6 @@ export const useChatStore = defineStore('chat', () => {
     ],
   });
 
-  // ==========================================
-  // 4. PROFILURI, GRUPURI & MESAJE
-  // ==========================================
   const profilesByChatId = ref<Record<string, ChatProfileDetails>>({
     '1': {
       username: 'andreea.ionescu',
@@ -384,7 +372,7 @@ export const useChatStore = defineStore('chat', () => {
     },
   });
 
-  const groupsById = ref<Record<string, GroupHeaderSubject>>({
+  const groupsById = ref<Record<string, ChatGroupSubject>>({
     '2': {
       id: '2',
       name: 'Proiect Colectiv Team',
@@ -528,7 +516,6 @@ export const useChatStore = defineStore('chat', () => {
   });
   const blockedChatIds = ref<Record<string, boolean>>({});
 
-  // Apel activ + cronometru live (mm:ss) pentru ChatHeader / GroupChatHeader / ChatProfilePanel
   const activeCall = ref<ActiveCallRecord | null>(null);
   const activeCallDuration = ref<string>('0:00');
   let callDurationTimer: ReturnType<typeof setInterval> | null = null;
@@ -550,9 +537,6 @@ export const useChatStore = defineStore('chat', () => {
     callDurationTimer = setInterval(update, 1000);
   };
 
-  // ==========================================
-  // 5. MANAGEMENT OBJECT URL-URI & GENERATOR ID-URI MONOTONIC
-  // ==========================================
   const messageBlobUrlsByChat = new Map<string, Set<string>>();
   const groupAvatarUrlByChat = new Map<string, string>();
 
@@ -566,6 +550,7 @@ export const useChatStore = defineStore('chat', () => {
   };
 
   const registerMessageBlobUrl = (chatKey: string, blob: File | Blob): string => {
+    if (typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') return '';
     const url = URL.createObjectURL(blob);
     let set = messageBlobUrlsByChat.get(chatKey);
     if (!set) {
@@ -576,7 +561,33 @@ export const useChatStore = defineStore('chat', () => {
     return url;
   };
 
+  const revokeSingleMessageBlobUrls = (chatKey: string, msg: ChatMessage) => {
+    if (typeof URL === 'undefined') return;
+    const set = messageBlobUrlsByChat.get(chatKey);
+    if (!set) return;
+
+    const urls = new Set<string>();
+    if (msg.attachment?.startsWith('blob:')) urls.add(msg.attachment);
+    if (Array.isArray(msg.attachments)) {
+      for (const att of msg.attachments) {
+        if (att.url.startsWith('blob:')) urls.add(att.url);
+      }
+    }
+
+    for (const url of urls) {
+      if (set.has(url)) {
+        URL.revokeObjectURL(url);
+        set.delete(url);
+      }
+    }
+
+    if (set.size === 0) {
+      messageBlobUrlsByChat.delete(chatKey);
+    }
+  };
+
   const revokeMessageBlobUrls = (chatKey: string) => {
+    if (typeof URL === 'undefined') return;
     const set = messageBlobUrlsByChat.get(chatKey);
     if (!set) return;
     set.forEach((url) => URL.revokeObjectURL(url));
@@ -584,7 +595,8 @@ export const useChatStore = defineStore('chat', () => {
     messageBlobUrlsByChat.delete(chatKey);
   };
 
-  const registerGroupAvatarUrl = (chatKey: string, file: File): string => {
+  const registerGroupAvatarUrl = (chatKey: string, file: File): string | null => {
+    if (typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') return null;
     const prev = groupAvatarUrlByChat.get(chatKey);
     if (prev) URL.revokeObjectURL(prev);
     const url = URL.createObjectURL(file);
@@ -593,15 +605,13 @@ export const useChatStore = defineStore('chat', () => {
   };
 
   const revokeGroupAvatarUrl = (chatKey: string) => {
+    if (typeof URL === 'undefined') return;
     const prev = groupAvatarUrlByChat.get(chatKey);
     if (!prev) return;
     URL.revokeObjectURL(prev);
     groupAvatarUrlByChat.delete(chatKey);
   };
 
-  // ==========================================
-  // 6. GETTERS / SELECTORI
-  // ==========================================
   const getChats = (lens: ChatLens): ChatListItem[] => chatsByLens.value[lens];
 
   const getContacts = (lens: ChatLens): ChatContact[] => contactsByLens.value[lens];
@@ -622,7 +632,7 @@ export const useChatStore = defineStore('chat', () => {
     return profilesByChatId.value[toKey(chatId)] ?? null;
   };
 
-  const getGroup = (chatId: ChatEntityId | null): GroupHeaderSubject | null => {
+  const getGroup = (chatId: ChatEntityId | null): ChatGroupSubject | null => {
     if (chatId === null) return null;
     return groupsById.value[toKey(chatId)] ?? null;
   };
@@ -650,8 +660,7 @@ export const useChatStore = defineStore('chat', () => {
     return Boolean(blockedChatIds.value[toKey(chatId)]);
   };
 
-  /** Contract complet aliniat cu ChatHeader / GroupChatHeader / ChatProfilePanel */
-  const getCallControls = (chatId: ChatEntityId | null): ChatHeaderCallControls => {
+  const getCallControls = (chatId: ChatEntityId | null): ChatCallControls => {
     const call = activeCall.value;
     if (!call) {
       return { activeCall: { status: 'idle' } };
@@ -667,10 +676,9 @@ export const useChatStore = defineStore('chat', () => {
     };
   };
 
-  /** Extrage media din mesaje singulare ȘI din albume multi-attachment pentru ChatProfilePanel */
-  const getSharedMedia = (chatId: ChatEntityId | null): MediaLightboxItem[] => {
+  const getSharedMedia = (chatId: ChatEntityId | null): ChatMediaItem[] => {
     const list = getMessages(chatId);
-    const items: MediaLightboxItem[] = [];
+    const items: ChatMediaItem[] = [];
 
     for (let i = list.length - 1; i >= 0; i--) {
       const msg = list[i];
@@ -680,10 +688,11 @@ export const useChatStore = defineStore('chat', () => {
         const imgs = msg.attachments.filter((a) => a.kind === 'image');
         for (let j = imgs.length - 1; j >= 0; j--) {
           const att = imgs[j];
-          if (!att?.url) continue;
+          const safeUrl = sanitizeSafeUrl(att?.url, { allowBlob: true, allowRelative: true });
+          if (!att || !safeUrl) continue;
           items.push({
             id: att.id ?? `${msg.id}-img-${j}`,
-            src: att.url,
+            src: safeUrl,
             alt: msg.text?.trim() || att.fileName || 'Shared photo',
             caption: msg.text?.trim() || null,
             fileName: att.fileName ?? null,
@@ -693,9 +702,11 @@ export const useChatStore = defineStore('chat', () => {
           });
         }
       } else if (msg.type === 'image' && msg.attachment) {
+        const safeUrl = sanitizeSafeUrl(msg.attachment, { allowBlob: true, allowRelative: true });
+        if (!safeUrl) continue;
         items.push({
           id: msg.id,
-          src: msg.attachment,
+          src: safeUrl,
           alt: msg.text?.trim() || msg.fileName || 'Shared photo',
           caption: msg.text?.trim() || null,
           fileName: msg.fileName ?? null,
@@ -709,10 +720,9 @@ export const useChatStore = defineStore('chat', () => {
     return items;
   };
 
-  /** Extrage fișiere din mesaje singulare ȘI din loturi multi-attachment pentru ChatProfilePanel */
-  const getSharedFiles = (chatId: ChatEntityId | null): SharedFileItem[] => {
+  const getSharedFiles = (chatId: ChatEntityId | null): ChatSharedFileItem[] => {
     const list = getMessages(chatId);
-    const items: SharedFileItem[] = [];
+    const items: ChatSharedFileItem[] = [];
 
     for (let i = list.length - 1; i >= 0; i--) {
       const msg = list[i];
@@ -722,11 +732,12 @@ export const useChatStore = defineStore('chat', () => {
         const files = msg.attachments.filter((a) => a.kind === 'file');
         for (let j = files.length - 1; j >= 0; j--) {
           const att = files[j];
-          if (!att?.url) continue;
+          const safeUrl = sanitizeSafeUrl(att?.url, { allowBlob: true, allowRelative: true });
+          if (!att || !safeUrl) continue;
           const fileName = att.fileName || 'Attachment';
           items.push({
             id: att.id ?? `${msg.id}-file-${j}`,
-            url: att.url,
+            url: safeUrl,
             fileName,
             metaLabel: formatFileMeta(fileName, att.fileSize),
             timestamp: msg.timestamp,
@@ -734,10 +745,12 @@ export const useChatStore = defineStore('chat', () => {
           });
         }
       } else if (msg.type === 'file' && msg.attachment) {
+        const safeUrl = sanitizeSafeUrl(msg.attachment, { allowBlob: true, allowRelative: true });
+        if (!safeUrl) continue;
         const fileName = msg.fileName || 'Attachment';
         items.push({
           id: msg.id,
-          url: msg.attachment,
+          url: safeUrl,
           fileName,
           metaLabel: formatFileMeta(fileName, msg.fileSize),
           timestamp: msg.timestamp,
@@ -750,12 +763,11 @@ export const useChatStore = defineStore('chat', () => {
   };
 
   const getUnreadChatsCount = (lens: ChatLens): number =>
-    chatsByLens.value[lens].filter((c) => c.unread > 0).length;
+    chatsByLens.value[lens].filter((c) => sanitizeUnreadCount(c.unread) > 0).length;
 
   const getTotalUnreadMessages = (lens: ChatLens): number =>
-    chatsByLens.value[lens].reduce((sum, c) => sum + (c.unread || 0), 0);
+    chatsByLens.value[lens].reduce((sum, c) => sum + sanitizeUnreadCount(c.unread), 0);
 
-  /** Deduplicare strictă pe contactId și username (fără coliziuni pe name) */
   const getExistingDirectChatMap = (lens: ChatLens): Record<string, ChatEntityId> => {
     const map: Record<string, ChatEntityId> = {};
     for (const chat of chatsByLens.value[lens]) {
@@ -766,7 +778,7 @@ export const useChatStore = defineStore('chat', () => {
 
       const username = profilesByChatId.value[key]?.username
         ?.trim()
-        .replace(/^@/, '')
+        .replace(/^@+/, '')
         .toLowerCase();
       if (username) map[username] = chat.id;
     }
@@ -775,6 +787,7 @@ export const useChatStore = defineStore('chat', () => {
 
   const findGroupChatIdByName = (lens: ChatLens, groupName: string): ChatEntityId | null => {
     const normalized = groupName.trim().toLowerCase();
+    if (!normalized) return null;
     const matched = chatsByLens.value[lens].find(
       (c) => c.isGroup && c.name.trim().toLowerCase() === normalized
     );
@@ -782,21 +795,18 @@ export const useChatStore = defineStore('chat', () => {
   };
 
   const findContactByUsername = (lens: ChatLens, username: string): ChatContact | null => {
-    const normalized = username.trim().replace(/^@/, '').toLowerCase();
+    const normalized = username.trim().replace(/^@+/, '').toLowerCase();
     if (!normalized) return null;
     return (
       contactsByLens.value[lens].find(
-        (c) => c.username.trim().replace(/^@/, '').toLowerCase() === normalized
+        (c) => c.username.trim().replace(/^@+/, '').toLowerCase() === normalized
       ) ?? null
     );
   };
 
-  // ==========================================
-  // 7. ACȚIUNI CONVERSAȚII (Read, Pin, Mute, Block, Call, Create)
-  // ==========================================
   const markChatAsRead = (lens: ChatLens, chatId: ChatEntityId) => {
     const target = getChatById(lens, chatId);
-    if (target && target.unread > 0) {
+    if (target && sanitizeUnreadCount(target.unread) > 0) {
       target.unread = 0;
     }
   };
@@ -818,7 +828,7 @@ export const useChatStore = defineStore('chat', () => {
 
   const toggleRead = (lens: ChatLens, chatId: ChatEntityId) => {
     const target = getChatById(lens, chatId);
-    if (target) target.unread = target.unread > 0 ? 0 : 1;
+    if (target) target.unread = sanitizeUnreadCount(target.unread) > 0 ? 0 : 1;
   };
 
   const endActiveCall = () => {
@@ -843,19 +853,18 @@ export const useChatStore = defineStore('chat', () => {
   };
 
   const toggleCall = (lens: ChatLens, chatId: ChatEntityId, callType: CallMode) => {
-    if (connectionStatus.value !== 'connected') return;
-    const chat = getChatById(lens, chatId);
-    if (!chat) return;
-    if (!chat.isGroup && isChatBlocked(chatId)) return;
-
     const key = toKey(chatId);
     if (activeCall.value?.chatKey === key && activeCall.value.type === callType) {
       endActiveCall();
       return;
     }
 
-    // Nu pornim un apel nou dacă există deja alt apel activ
+    if (connectionStatus.value !== 'connected') return;
     if (activeCall.value) return;
+
+    const chat = getChatById(lens, chatId);
+    if (!chat) return;
+    if (!chat.isGroup && isChatBlocked(chatId)) return;
 
     const startedAt = Date.now();
     activeCall.value = { chatKey: key, lens, type: callType, startedAt };
@@ -863,16 +872,17 @@ export const useChatStore = defineStore('chat', () => {
   };
 
   const createChat = (lens: ChatLens, payload: CreateChatPayload): ChatEntityId => {
-    // Protecție suplimentară anti-duplicare pentru DM
+    const trimmedInitial = payload.initialMessage?.trim() || '';
+
     if (payload.mode === 'direct') {
       const existingMap = getExistingDirectChatMap(lens);
-      const cleanUsername = payload.contact.username.trim().replace(/^@/, '').toLowerCase();
+      const cleanUsername = payload.contact.username.trim().replace(/^@+/, '').toLowerCase();
       const existingId =
         existingMap[toKey(payload.contact.id)] ??
         (cleanUsername ? existingMap[cleanUsername] : undefined);
       if (existingId !== undefined) {
-        if (payload.initialMessage) {
-          sendMessage(lens, existingId, { type: 'text', text: payload.initialMessage });
+        if (trimmedInitial) {
+          sendMessage(lens, existingId, { type: 'text', text: trimmedInitial });
         }
         return existingId;
       }
@@ -882,11 +892,11 @@ export const useChatStore = defineStore('chat', () => {
     const key = toKey(newId);
     const createdAt = Date.now();
 
-    const initialMsgList: ChatMessage[] = payload.initialMessage
+    const initialMsgList: ChatMessage[] = trimmedInitial
       ? [
           {
             id: nextMessageId(),
-            text: payload.initialMessage,
+            text: trimmedInitial,
             isMine: true,
             senderId: currentUserId.value,
             timestamp: new Date(createdAt),
@@ -902,22 +912,27 @@ export const useChatStore = defineStore('chat', () => {
     };
 
     if (payload.mode === 'direct') {
+      const safeAvatar = sanitizeSafeUrl(payload.contact.avatarUrl, {
+        allowBlob: true,
+        allowRelative: true,
+      });
+
       const newItem: ChatListItem = {
         id: newId,
-        name: payload.contact.name,
-        message: payload.initialMessage || 'Start the conversation...',
+        name: payload.contact.name.trim() || 'User',
+        message: trimmedInitial || 'Start the conversation...',
         lastMessageAt: createdAt,
         unread: 0,
-        avatarUrl: payload.contact.avatarUrl ?? null,
+        avatarUrl: safeAvatar,
         status: payload.contact.status ?? 'offline',
-        isLastMessageMine: Boolean(payload.initialMessage),
-        deliveryStatus: payload.initialMessage ? 'sent' : undefined,
+        isLastMessageMine: Boolean(trimmedInitial),
+        deliveryStatus: trimmedInitial ? 'sent' : undefined,
       };
 
       profilesByChatId.value = {
         ...profilesByChatId.value,
         [key]: {
-          username: payload.contact.username,
+          username: payload.contact.username.trim().replace(/^@+/, ''),
           role: payload.contact.role,
         },
       };
@@ -933,22 +948,31 @@ export const useChatStore = defineStore('chat', () => {
         ? registerGroupAvatarUrl(key, payload.avatarFile)
         : null;
 
+      const cleanName = payload.name.trim() || 'New Group';
+      const seenMemberIds = new Set<string>([currentUserId.value]);
+      const dedupedMembers = payload.members.filter((m) => {
+        const id = toKey(m.id);
+        if (!id || seenMemberIds.has(id)) return false;
+        seenMemberIds.add(id);
+        return true;
+      });
+
       const onlineCount =
-        payload.members.filter((m) => m.status === 'online').length + 1;
+        dedupedMembers.filter((m) => m.status === 'online').length + 1;
 
       groupsById.value = {
         ...groupsById.value,
         [key]: {
           id: key,
-          name: payload.name,
+          name: cleanName,
           avatarUrl: groupAvatarUrl,
-          membersCount: payload.members.length + 1,
+          membersCount: dedupedMembers.length + 1,
           onlineCount,
           typingUsers: [],
-          members: payload.members.map((m) => ({
+          members: dedupedMembers.map((m) => ({
             id: toKey(m.id),
             name: m.name,
-            avatarUrl: m.avatarUrl ?? null,
+            avatarUrl: sanitizeSafeUrl(m.avatarUrl, { allowBlob: true, allowRelative: true }),
           })),
         },
       };
@@ -964,16 +988,16 @@ export const useChatStore = defineStore('chat', () => {
 
       const newItem: ChatListItem = {
         id: newId,
-        name: payload.name,
+        name: cleanName,
         message:
-          payload.initialMessage ||
-          `Group created with ${payload.members.length} ${payload.members.length === 1 ? 'member' : 'members'}`,
+          trimmedInitial ||
+          `Group created with ${dedupedMembers.length} ${dedupedMembers.length === 1 ? 'member' : 'members'}`,
         lastMessageAt: createdAt,
         unread: 0,
         avatarUrl: groupAvatarUrl,
         isGroup: true,
-        isLastMessageMine: Boolean(payload.initialMessage),
-        deliveryStatus: payload.initialMessage ? 'sent' : undefined,
+        isLastMessageMine: Boolean(trimmedInitial),
+        deliveryStatus: trimmedInitial ? 'sent' : undefined,
       };
 
       chatsByLens.value[lens] = [newItem, ...chatsByLens.value[lens]];
@@ -1006,11 +1030,12 @@ export const useChatStore = defineStore('chat', () => {
       },
     });
   };
-  // ==========================================
-  // 8. ACȚIUNI GRUP (Add Member, Toggle Admin, Remove Member, Leave)
-  // ==========================================
+
   const addMemberToGroup = (chatId: ChatEntityId, contact: ChatContact) => {
     const key = toKey(chatId);
+    const contactKey = toKey(contact.id);
+    if (!contactKey || contactKey === currentUserId.value) return;
+
     const currentAdmins = profilesByChatId.value[key]?.adminIds ?? [];
     if (!currentAdmins.includes(currentUserId.value)) return;
 
@@ -1018,7 +1043,7 @@ export const useChatStore = defineStore('chat', () => {
     if (!currentGroup) return;
 
     const existingMembers = currentGroup.members ?? [];
-    if (existingMembers.some((m) => toKey(m.id) === toKey(contact.id))) return;
+    if (existingMembers.some((m) => toKey(m.id) === contactKey)) return;
 
     groupsById.value = {
       ...groupsById.value,
@@ -1029,7 +1054,14 @@ export const useChatStore = defineStore('chat', () => {
           (currentGroup.onlineCount ?? 0) + (contact.status === 'online' ? 1 : 0),
         members: [
           ...existingMembers,
-          { id: toKey(contact.id), name: contact.name, avatarUrl: contact.avatarUrl ?? null },
+          {
+            id: contactKey,
+            name: contact.name,
+            avatarUrl: sanitizeSafeUrl(contact.avatarUrl, {
+              allowBlob: true,
+              allowRelative: true,
+            }),
+          },
         ],
       },
     };
@@ -1037,7 +1069,10 @@ export const useChatStore = defineStore('chat', () => {
 
   const toggleGroupAdmin = (chatId: ChatEntityId, memberId: string) => {
     const key = toKey(chatId);
-    if (memberId === currentUserId.value) return;
+    if (!memberId || memberId === currentUserId.value) return;
+
+    const currentGroup = groupsById.value[key];
+    if (!currentGroup?.members?.some((m) => toKey(m.id) === memberId)) return;
 
     const currentProfile = profilesByChatId.value[key] ?? {};
     const currentAdmins = currentProfile.adminIds ?? [];
@@ -1063,7 +1098,7 @@ export const useChatStore = defineStore('chat', () => {
     memberId: string
   ) => {
     const key = toKey(chatId);
-    if (memberId === currentUserId.value) return;
+    if (!memberId || memberId === currentUserId.value) return;
 
     const currentProfile = profilesByChatId.value[key] ?? {};
     const currentAdmins = currentProfile.adminIds ?? [];
@@ -1129,9 +1164,6 @@ export const useChatStore = defineStore('chat', () => {
     blockedChatIds.value = nextBlocked;
   };
 
-  // ==========================================
-  // 9. ACȚIUNI MESAJE (Send, Receive WS, Edit, Delete, React, Retry, Clear)
-  // ==========================================
   const bumpChatToTop = (
     lens: ChatLens,
     chatId: ChatEntityId,
@@ -1158,7 +1190,11 @@ export const useChatStore = defineStore('chat', () => {
     chatId: ChatEntityId,
     payload: ChatSendPayload,
     meta: { replyToId?: ChatEntityId } = {}
-  ): ChatMessage => {
+  ): ChatMessage | null => {
+    const chat = getChatById(lens, chatId);
+    if (!chat) return null;
+    if (!chat.isGroup && isChatBlocked(chatId)) return null;
+
     const key = toKey(chatId);
     const sentAt = Date.now();
     const id = nextMessageId();
@@ -1166,9 +1202,12 @@ export const useChatStore = defineStore('chat', () => {
     let createdMsg: ChatMessage;
 
     if (payload.type === 'text') {
+      const trimmed = payload.text.trim();
+      if (!trimmed) return null;
+
       createdMsg = {
         id,
-        text: payload.text,
+        text: trimmed,
         isMine: true,
         senderId: currentUserId.value,
         timestamp: new Date(sentAt),
@@ -1177,6 +1216,9 @@ export const useChatStore = defineStore('chat', () => {
         replyToId: meta.replyToId,
       };
     } else if (payload.type === 'audio') {
+      const audioUrl = registerMessageBlobUrl(key, payload.file);
+      if (!audioUrl) return null;
+
       createdMsg = {
         id,
         text: '',
@@ -1185,26 +1227,32 @@ export const useChatStore = defineStore('chat', () => {
         timestamp: new Date(sentAt),
         status: 'sent',
         type: 'audio',
-        attachment: registerMessageBlobUrl(key, payload.file),
+        attachment: audioUrl,
         duration: payload.duration,
         waveform: payload.waveform,
         replyToId: meta.replyToId,
       };
     } else {
-      const mappedAttachments: ChatMessageAttachment[] = payload.files.map((item, idx) => ({
-        id: `${id}-att-${idx}`,
-        url: registerMessageBlobUrl(key, item.file),
-        kind: item.kind,
-        fileName: item.file.name,
-        fileSize: item.file.size,
-        mimeType: item.file.type || undefined,
-      }));
+      if (payload.files.length === 0) return null;
+
+      const mappedAttachments: ChatMessageAttachment[] = payload.files
+        .map((item, idx) => ({
+          id: `${id}-att-${idx}`,
+          url: registerMessageBlobUrl(key, item.file),
+          kind: item.kind,
+          fileName: item.file.name,
+          fileSize: item.file.size,
+          mimeType: item.file.type || undefined,
+        }))
+        .filter((att) => Boolean(att.url));
+
+      if (mappedAttachments.length === 0) return null;
 
       const single = mappedAttachments.length === 1 ? mappedAttachments[0] : undefined;
 
       createdMsg = {
         id,
-        text: payload.text ?? '',
+        text: payload.text?.trim() ?? '',
         isMine: true,
         senderId: currentUserId.value,
         timestamp: new Date(sentAt),
@@ -1238,13 +1286,16 @@ export const useChatStore = defineStore('chat', () => {
     return createdMsg;
   };
 
-  /** Pregătit pentru mesaje primite live prin WebSocket (cu deduplicare pe id). */
   const receiveIncomingMessage = (
     lens: ChatLens,
     chatId: ChatEntityId,
     msg: ChatMessage,
     isCurrentlyViewing = false
   ) => {
+    const existingChat = getChatById(lens, chatId);
+    if (!existingChat) return;
+    if (!existingChat.isGroup && !msg.isMine && isChatBlocked(chatId)) return;
+
     const key = toKey(chatId);
     const currentList = messagesByChatId.value[key] ?? [];
     if (currentList.some((m) => toKey(m.id) === toKey(msg.id))) return;
@@ -1254,20 +1305,22 @@ export const useChatStore = defineStore('chat', () => {
       [key]: [...currentList, msg],
     };
 
-    const existingChat = getChatById(lens, chatId);
     const preview = resolveMessagePreview(msg);
 
     bumpChatToTop(lens, chatId, {
       message: preview.message,
       lastMessageKind: preview.kind,
       lastMessageSenderName:
-        existingChat?.isGroup && msg.senderName
+        existingChat.isGroup && !msg.isMine && msg.senderName
           ? (msg.senderName.trim().split(/\s+/)[0] ?? msg.senderName)
           : null,
       lastMessageAt: msg.timestamp,
-      isLastMessageMine: false,
-      deliveryStatus: undefined,
-      unread: isCurrentlyViewing ? 0 : (existingChat?.unread ?? 0) + 1,
+      isLastMessageMine: msg.isMine,
+      deliveryStatus: msg.isMine ? msg.status : undefined,
+      unread:
+        isCurrentlyViewing || msg.isMine
+          ? 0
+          : sanitizeUnreadCount(existingChat.unread) + 1,
     });
   };
 
@@ -1276,6 +1329,9 @@ export const useChatStore = defineStore('chat', () => {
     chatId: ChatEntityId,
     payload: ChatEditPayload
   ) => {
+    const trimmed = payload.text.trim();
+    if (!trimmed) return;
+
     const key = toKey(chatId);
     const targetId = toKey(payload.messageId);
     const list = messagesByChatId.value[key] ?? [];
@@ -1283,7 +1339,8 @@ export const useChatStore = defineStore('chat', () => {
 
     const nextList = list.map((m) => {
       if (toKey(m.id) !== targetId) return m;
-      updatedMessage = { ...m, text: payload.text, isEdited: true };
+      if (!m.isMine || m.isDeleted || m.type !== 'text') return m;
+      updatedMessage = { ...m, text: trimmed, isEdited: true };
       return updatedMessage;
     });
 
@@ -1311,6 +1368,10 @@ export const useChatStore = defineStore('chat', () => {
     const key = toKey(chatId);
     const targetId = toKey(deleted.id);
     const list = messagesByChatId.value[key] ?? [];
+    const target = list.find((m) => toKey(m.id) === targetId);
+    if (!target || !target.isMine || target.isDeleted) return;
+
+    revokeSingleMessageBlobUrls(key, target);
 
     const nextList = list.map((m) =>
       toKey(m.id) === targetId
@@ -1342,16 +1403,22 @@ export const useChatStore = defineStore('chat', () => {
     messageId: ChatEntityId,
     emoji: string
   ) => {
+    const cleanEmoji = emoji.trim();
+    if (!cleanEmoji) return;
+
     const key = toKey(chatId);
     const targetId = toKey(messageId);
     const userId = currentUserId.value;
     const list = messagesByChatId.value[key] ?? [];
+    let changed = false;
 
     const nextList = list.map((msg) => {
       if (toKey(msg.id) !== targetId) return msg;
+      if (msg.isDeleted || msg.status === 'sending' || msg.status === 'failed') return msg;
 
+      changed = true;
       const nextReactions: Record<string, ChatEntityId | ChatEntityId[]> = {};
-      const existingForEmoji = msg.reactions?.[emoji];
+      const existingForEmoji = msg.reactions?.[cleanEmoji];
       const existingList = Array.isArray(existingForEmoji)
         ? existingForEmoji
         : existingForEmoji !== undefined && existingForEmoji !== null
@@ -1371,18 +1438,20 @@ export const useChatStore = defineStore('chat', () => {
       }
 
       if (!alreadyReacted) {
-        const existing = nextReactions[emoji];
+        const existing = nextReactions[cleanEmoji];
         if (Array.isArray(existing)) {
-          nextReactions[emoji] = [...existing, userId];
+          nextReactions[cleanEmoji] = [...existing, userId];
         } else if (existing !== undefined) {
-          nextReactions[emoji] = [existing, userId];
+          nextReactions[cleanEmoji] = [existing, userId];
         } else {
-          nextReactions[emoji] = [userId];
+          nextReactions[cleanEmoji] = [userId];
         }
       }
 
       return { ...msg, reactions: nextReactions };
     });
+
+    if (!changed) return;
 
     messagesByChatId.value = {
       ...messagesByChatId.value,
@@ -1398,10 +1467,16 @@ export const useChatStore = defineStore('chat', () => {
     const key = toKey(chatId);
     const targetId = toKey(retried.id);
     const list = messagesByChatId.value[key] ?? [];
+    let changed = false;
 
-    const nextList = list.map((m) =>
-      toKey(m.id) === targetId ? { ...m, status: 'sent' as const } : m
-    );
+    const nextList = list.map((m) => {
+      if (toKey(m.id) !== targetId) return m;
+      if (!m.isMine || m.status !== 'failed') return m;
+      changed = true;
+      return { ...m, status: 'sent' as const };
+    });
+
+    if (!changed) return;
 
     messagesByChatId.value = {
       ...messagesByChatId.value,
@@ -1436,8 +1511,11 @@ export const useChatStore = defineStore('chat', () => {
 
   const openOrCreateFromSocialChat = (socialChat: SocialChatBridgeInput): ChatEntityId => {
     const normalizedName = socialChat.name.trim().toLowerCase();
+    const isGroupTarget = Boolean(socialChat.isGroup);
     const existing = chatsByLens.value.SOCIAL.find(
-      (c) => c.name.trim().toLowerCase() === normalizedName
+      (c) =>
+        Boolean(c.isGroup) === isGroupTarget &&
+        c.name.trim().toLowerCase() === normalizedName
     );
 
     if (existing) {
@@ -1450,38 +1528,54 @@ export const useChatStore = defineStore('chat', () => {
       : Date.now();
     const safeTime = Number.isNaN(createdAt) ? Date.now() : createdAt;
 
-    if (socialChat.isGroup) {
+    if (isGroupTarget) {
       return createChat('SOCIAL', {
         mode: 'group',
         name: socialChat.name,
         members: [],
-        initialMessage: socialChat.message || undefined,
+        initialMessage: socialChat.message?.trim() || undefined,
         avatarFile: undefined,
       });
     }
 
     const newId = ++nextChatNumericId;
     const key = toKey(newId);
-    const username = slugifyUsername(socialChat.name) || `social.${socialChat.id}`;
+    const knownContact = contactsByLens.value.SOCIAL.find(
+      (c) => c.name.trim().toLowerCase() === normalizedName
+    );
+    const username =
+      knownContact?.username || slugifyUsername(socialChat.name) || `social.${socialChat.id}`;
+
+    const trimmedMsg = socialChat.message?.trim() || '';
+    const previewKind: ChatMessagePreviewKind =
+      socialChat.messageType === 'image' ||
+      socialChat.messageType === 'audio' ||
+      socialChat.messageType === 'file'
+        ? socialChat.messageType
+        : 'text';
 
     const previewText =
-      socialChat.message?.trim() ||
-      (socialChat.messageType === 'image'
+      trimmedMsg ||
+      (previewKind === 'image'
         ? 'Photo'
-        : socialChat.messageType === 'audio'
+        : previewKind === 'audio'
           ? 'Voice message'
-          : socialChat.messageType === 'file'
+          : previewKind === 'file'
             ? 'File attachment'
             : 'Start the conversation...');
 
     chatsByLens.value.SOCIAL = [
       {
         id: newId,
-        name: socialChat.name,
+        name: socialChat.name.trim() || 'User',
         message: previewText,
+        lastMessageKind: previewKind,
         lastMessageAt: safeTime,
         unread: 0,
-        avatarUrl: socialChat.avatar ?? null,
+        avatarUrl: sanitizeSafeUrl(socialChat.avatar, {
+          allowBlob: true,
+          allowRelative: true,
+        }),
         status: socialChat.active ? 'online' : 'offline',
       },
       ...chatsByLens.value.SOCIAL,
@@ -1495,32 +1589,43 @@ export const useChatStore = defineStore('chat', () => {
       },
     };
 
-    if (socialChat.message || socialChat.messageType === 'image') {
-      messagesByChatId.value = {
-        ...messagesByChatId.value,
-        [key]: [
-          {
-            id: nextMessageId(),
-            text: socialChat.message || '',
-            isMine: false,
-            timestamp: new Date(safeTime),
-            status: 'read',
-            type: socialChat.messageType === 'image' ? 'image' : 'text',
-          },
-        ],
-      };
-    } else {
-      messagesByChatId.value = {
-        ...messagesByChatId.value,
-        [key]: [],
-      };
-    }
+    directContactIdByChatId.value = {
+      ...directContactIdByChatId.value,
+      [key]: knownContact ? toKey(knownContact.id) : `social-${socialChat.id}`,
+    };
+
+    messagesByChatId.value = {
+      ...messagesByChatId.value,
+      [key]: trimmedMsg
+        ? [
+            {
+              id: nextMessageId(),
+              text: trimmedMsg,
+              isMine: false,
+              timestamp: new Date(safeTime),
+              status: 'read',
+              type: 'text',
+            },
+          ]
+        : [],
+    };
 
     return newId;
   };
 
+  const cleanupResources = () => {
+    endActiveCall();
+    detachNetworkListeners?.();
+    detachNetworkListeners = null;
+    for (const key of Array.from(messageBlobUrlsByChat.keys())) {
+      revokeMessageBlobUrls(key);
+    }
+    for (const key of Array.from(groupAvatarUrlByChat.keys())) {
+      revokeGroupAvatarUrl(key);
+    }
+  };
+
   return {
-    // State
     currentUserId,
     currentUserName,
     currentUsername,
@@ -1535,7 +1640,6 @@ export const useChatStore = defineStore('chat', () => {
     activeCall,
     activeCallDuration,
 
-    // Selectors
     getChats,
     getContacts,
     getChatById,
@@ -1553,7 +1657,6 @@ export const useChatStore = defineStore('chat', () => {
     findGroupChatIdByName,
     findContactByUsername,
 
-    // Actions — Chats & Calls
     markChatAsRead,
     togglePin,
     toggleMute,
@@ -1565,13 +1668,11 @@ export const useChatStore = defineStore('chat', () => {
     createChat,
     openOrCreateDirectChat,
 
-    // Actions — Groups
     addMemberToGroup,
     toggleGroupAdmin,
     removeMemberFromGroup,
     leaveGroup,
 
-    // Actions — Messages
     sendMessage,
     receiveIncomingMessage,
     editMessage,
@@ -1579,6 +1680,7 @@ export const useChatStore = defineStore('chat', () => {
     reactToMessage,
     retryMessage,
     clearChat,
-    openOrCreateFromSocialChat
+    openOrCreateFromSocialChat,
+    cleanupResources,
   };
 });
