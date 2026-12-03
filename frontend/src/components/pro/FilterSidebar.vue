@@ -35,7 +35,7 @@ const availableSkills = [
 const activeFiltersCount = computed(() => {
   let count = 0;
   if (filters.value.searchQuery.trim() !== '') count++;
-  if (filters.value.selectedDomain !== 'it') count++;
+  if (filters.value.selectedDomain !== '') count++;
   if (filters.value.selectedSkills.length > 0) count += filters.value.selectedSkills.length;
   if (filters.value.maxAge < 30) count++;
   if (filters.value.maxDistance < 50) count++;
@@ -43,6 +43,11 @@ const activeFiltersCount = computed(() => {
   if (filters.value.onlyVerifiedStudents) count++;
   return count;
 });
+
+const applyAndClose = () => {
+  proStore.fetchTalents();
+  emit('close');
+};
 </script>
 
 <template>
@@ -106,6 +111,7 @@ const activeFiltersCount = computed(() => {
                   v-model="filters.selectedDomain"
                   class="w-full px-3.5 py-2.5 rounded-xl bg-slate-900 border border-white/10 text-xs text-slate-200 focus:outline-none focus:border-indigo-500/60 appearance-none cursor-pointer transition-all"
                 >
+                  <option value="">Toate domeniile</option>
                   <option value="it">IT & Dezvoltare Software</option>
                   <option value="design">UI/UX & Design Digital</option>
                   <option value="data">Data Science & AI</option>
@@ -243,7 +249,7 @@ const activeFiltersCount = computed(() => {
 
             <button
               type="button"
-              @click="emit('close')"
+              @click="applyAndClose"
               class="flex-1 py-2.5 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold shadow-[0_0_16px_rgba(79,70,229,0.45)] transition-all cursor-pointer"
             >
               Apply Filters{{ activeFiltersCount > 0 ? ` (${activeFiltersCount})` : '' }}

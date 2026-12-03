@@ -12,7 +12,7 @@ export interface ProFilterState {
 
 const filters = reactive<ProFilterState>({
   searchQuery: '',
-  selectedDomain: 'it',
+  selectedDomain: '',
   selectedSkills: [],
   maxAge: 30,
   maxDistance: 50,
@@ -32,7 +32,7 @@ export function useProFilters() {
 
   function resetFilters() {
     filters.searchQuery = '';
-    filters.selectedDomain = 'it';
+    filters.selectedDomain = '';
     filters.selectedSkills = [];
     filters.maxAge = 30;
     filters.maxDistance = 50;

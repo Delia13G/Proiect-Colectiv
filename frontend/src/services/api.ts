@@ -221,7 +221,7 @@ api.interceptors.request.use((config: InternalAxiosRequestConfig) => {
     headers.delete('Content-Type');
   }
 
-  const token = authHandlers.getAccessToken?.()?.trim();
+  const token = (authHandlers.getAccessToken?.() ?? (typeof localStorage !== 'undefined' ? localStorage.getItem('token') : null))?.trim();
   if (token && !headers.has('Authorization')) {
     headers.set('Authorization', `Bearer ${token}`);
   }

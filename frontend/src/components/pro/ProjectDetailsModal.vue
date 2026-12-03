@@ -9,12 +9,17 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   (e: 'close'): void;
-  (e: 'save', projectId: number, updates: { progress: number; dueSoon: boolean }): void;
+  (
+    e: 'save',
+    projectId: number,
+    updates: { progress: number; dueSoon: boolean; dueDate: string | null }
+  ): void;
   (e: 'delete', projectId: number): void;
 }>();
 
 const progress = ref(0);
 const dueSoon = ref(false);
+const dueDate = ref('');
 
 watch(
   () => props.project,
@@ -22,6 +27,7 @@ watch(
     if (val) {
       progress.value = val.progress ?? 0;
       dueSoon.value = Boolean(val.dueSoon);
+      dueDate.value = val.dueDate ?? '';
     }
   },
   { immediate: true }
@@ -31,7 +37,8 @@ const handleSave = () => {
   if (!props.project) return;
   emit('save', props.project.id, {
     progress: Number(progress.value),
-    dueSoon: dueSoon.value
+    dueSoon: dueSoon.value,
+    dueDate: dueDate.value ? dueDate.value : null
   });
   emit('close');
 };
@@ -93,6 +100,16 @@ const handleDelete = () => {
           max="100"
           step="5"
           class="w-full accent-indigo-500 cursor-pointer"
+        />
+      </div>
+
+      <!-- Termen limită (Due Date) -->
+      <div class="flex flex-col gap-1.5">
+        <label class="text-xs font-semibold text-slate-300">Termen limită (Due Date)</label>
+        <input
+          v-model="dueDate"
+          type="date"
+          class="w-full px-3 py-2 rounded-xl bg-white/5 border border-white/10 text-xs text-slate-200 focus:outline-none focus:border-indigo-500/60 transition-all"
         />
       </div>
 

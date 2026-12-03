@@ -18,7 +18,11 @@ import {
   User,
   Settings,
   LogOut,
+  Bell,
+  Check,
+  CheckCheck,
 } from 'lucide-vue-next';
+import api from '../../services/api';
 import { useChatStore } from '../../stores/useChatStore';
 import { getLensTheme, normalizeLens } from '../../utils/lensTheme';
 import { getAvatarInitials, getAvatarTone } from '../../utils/avatar';
@@ -117,9 +121,83 @@ const LENS_CONFIG: Record<ChatLens, LensNavConfig> = {
 const activeConfig = computed<LensNavConfig>(() => LENS_CONFIG[activeLens.value]);
 const activeTheme = computed(() => getLensTheme(activeLens.value));
 
+const backendUnread = ref<Record<ChatLens, number>>({ DATE: 0, SOCIAL: 0, PRO: 0 });
+const notificationsList = ref<Array<{
+  id: number;
+  lens: ChatLens;
+  type: string;
+  title: string;
+  body: string;
+  isRead: boolean;
+  createdAt: string;
+}>>([]);
+const isNotificationsOpen = ref(false);
+const isLoadingNotifications = ref(false);
+const notifContainerRef = ref<HTMLElement | null>(null);
+let notifPollTimer: ReturnType<typeof setInterval> | null = null;
+
+const totalBackendUnread = computed(
+  () => backendUnread.value.DATE + backendUnread.value.SOCIAL + backendUnread.value.PRO
+);
+
+const fetchBackendNotifications = async () => {
+  if (!localStorage.getItem('token')) return;
+  try {
+    const { data } = await api.get<{ DATE?: number; SOCIAL?: number; PRO?: number }>(
+      '/api/notifications/unread'
+    );
+    backendUnread.value = {
+      DATE: data.DATE ?? 0,
+      SOCIAL: data.SOCIAL ?? 0,
+      PRO: data.PRO ?? 0,
+    };
+  } catch {
+    // ignore transient polling errors
+  }
+};
+
+const toggleNotificationsDropdown = async () => {
+  isDropdownOpen.value = false;
+  isNotificationsOpen.value = !isNotificationsOpen.value;
+  if (isNotificationsOpen.value && localStorage.getItem('token')) {
+    isLoadingNotifications.value = true;
+    try {
+      const { data } = await api.get<{ items: typeof notificationsList.value }>('/api/notifications', {
+        params: { page: 0, size: 20 },
+      });
+      notificationsList.value = data.items;
+    } finally {
+      isLoadingNotifications.value = false;
+    }
+  }
+};
+
+const handleNotificationClick = async (item: (typeof notificationsList.value)[number]) => {
+  if (!item.isRead) {
+    await api.put(`/api/notifications/${item.id}/read`);
+    item.isRead = true;
+    if (backendUnread.value[item.lens] > 0) backendUnread.value[item.lens]--;
+  }
+  isNotificationsOpen.value = false;
+  if (item.lens === 'PRO') await router.push('/pro');
+  else if (item.lens === 'SOCIAL') await router.push('/social');
+  else if (item.lens === 'DATE') await router.push('/dating');
+};
+
+const markAllBackendRead = async () => {
+  if (!localStorage.getItem('token')) return;
+  await Promise.all(
+    (['PRO', 'SOCIAL', 'DATE'] as const)
+      .filter((l) => backendUnread.value[l] > 0)
+      .map((l) => api.post(`/api/notifications/mark-read/${l}`))
+  );
+  backendUnread.value = { DATE: 0, SOCIAL: 0, PRO: 0 };
+  notificationsList.value.forEach((n) => { n.isRead = true; });
+};
+
 const getLensBadgeCount = (lens: ChatLens): number => {
   const unread = chatStore.getTotalUnreadMessages(lens);
-  const extra = props.extraNotifications[lens] ?? 0;
+  const extra = (props.extraNotifications[lens] ?? 0) + (backendUnread.value[lens] ?? 0);
   const total = (Number.isFinite(unread) ? unread : 0) + (Number.isFinite(extra) ? extra : 0);
   return Math.max(0, Math.floor(total));
 };
@@ -509,6 +587,18 @@ onMounted(() => {
 
   syncCachedAvatarError();
   nextTick(measurePillNow);
+  fetchBackendNotifications();
+  notifPollTimer = setInterval(fetchBackendNotifications, 8000);
+  if (typeof window !== 'undefined') {
+    window.addEventListener('focus', fetchBackendNotifications);
+  }
+  if (typeof document !== 'undefined') {
+    document.addEventListener('click', (e: MouseEvent) => {
+      if (isNotificationsOpen.value && notifContainerRef.value && !notifContainerRef.value.contains(e.target as Node)) {
+        isNotificationsOpen.value = false;
+      }
+    });
+  }
 
   if (typeof document !== 'undefined' && 'fonts' in document) {
     void document.fonts.ready
@@ -524,6 +614,13 @@ onUnmounted(() => {
   desktopBtnRefs.clear();
   detachDropdownListeners();
   cancelTransitionEnable();
+  if (notifPollTimer) {
+    clearInterval(notifPollTimer);
+    notifPollTimer = null;
+  }
+  if (typeof window !== 'undefined') {
+    window.removeEventListener('focus', fetchBackendNotifications);
+  }
 
   if (typeof window !== 'undefined') {
     window.removeEventListener('scroll', handleScroll);
@@ -626,7 +723,66 @@ onUnmounted(() => {
       </button>
     </nav>
 
-    <div ref="profileContainerRef" class="flex items-center gap-3 relative">
+    <div class="flex items-center gap-3">
+      <div ref="notifContainerRef" class="relative">
+        <button
+          type="button"
+          @click="toggleNotificationsDropdown"
+          aria-label="Notifications"
+          class="relative w-10 h-10 rounded-full bg-slate-900/80 border border-white/10 hover:border-indigo-400/50 text-slate-300 hover:text-white flex items-center justify-center transition-all cursor-pointer outline-none"
+        >
+          <Bell :size="18" />
+          <span
+            v-if="totalBackendUnread > 0"
+            class="absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 flex items-center justify-center rounded-full bg-rose-500 border-2 border-slate-950 text-[9px] font-bold text-white"
+          >
+            {{ totalBackendUnread > 99 ? '99+' : totalBackendUnread }}
+          </span>
+        </button>
+
+        <div
+          v-if="isNotificationsOpen"
+          class="absolute right-0 top-12 w-80 sm:w-96 bg-slate-900 border border-white/10 rounded-2xl shadow-2xl overflow-hidden z-50 flex flex-col max-h-[70vh]"
+        >
+          <div class="px-4 py-3 border-b border-white/10 flex items-center justify-between bg-slate-950/50">
+            <span class="text-sm font-bold text-white">Notificări ({{ totalBackendUnread }})</span>
+            <button
+              v-if="totalBackendUnread > 0"
+              type="button"
+              @click="markAllBackendRead"
+              class="flex items-center gap-1 text-[11px] font-semibold text-indigo-400 hover:text-indigo-300 cursor-pointer"
+            >
+              <CheckCheck :size="14" /> Marchează citite
+            </button>
+          </div>
+          <div class="overflow-y-auto divide-y divide-white/5">
+            <div v-if="isLoadingNotifications" class="p-6 text-center text-xs text-slate-400">
+              Se încarcă...
+            </div>
+            <button
+              v-else-if="notificationsList.length > 0"
+              v-for="item in notificationsList"
+              :key="item.id"
+              type="button"
+              @click="handleNotificationClick(item)"
+              class="w-full text-left px-4 py-3 hover:bg-white/5 flex items-start gap-2.5 cursor-pointer"
+              :class="!item.isRead ? 'bg-indigo-500/[0.07]' : ''"
+            >
+              <span class="px-1.5 py-0.5 rounded text-[9px] font-bold bg-indigo-500/20 text-indigo-300 shrink-0">
+                {{ item.lens }}
+              </span>
+              <div class="flex-1 min-w-0">
+                <p class="text-xs font-semibold text-white truncate">{{ item.title }}</p>
+                <p class="text-[11px] text-slate-400 line-clamp-2">{{ item.body }}</p>
+              </div>
+              <Check v-if="item.isRead" :size="12" class="text-slate-600 shrink-0 mt-1" />
+            </button>
+            <div v-else class="p-6 text-center text-xs text-slate-400">Nicio notificare încă.</div>
+          </div>
+        </div>
+      </div>
+
+      <div ref="profileContainerRef" class="flex items-center gap-3 relative">
       <button
         ref="profileTriggerRef"
         type="button"
@@ -717,6 +873,7 @@ onUnmounted(() => {
           </button>
         </div>
       </transition>
+      </div>
     </div>
 
     <Teleport to="body">

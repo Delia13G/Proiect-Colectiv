@@ -2,6 +2,7 @@
 <script setup lang="ts">
 import { ref, watch } from 'vue';
 import { X, Send, UserPlus } from 'lucide-vue-next';
+import { getAvatarInitials } from '../../utils/avatar';
 
 // Definim proprietățile pe care le primim de la ProExploreView
 const props = defineProps<{
@@ -70,7 +71,13 @@ const handleSubmit = () => {
           </p>
           
           <div class="flex items-center gap-3 p-3 bg-slate-800/50 rounded-xl border border-white/5 mb-5">
-            <img :src="target?.avatar" class="w-10 h-10 rounded-full object-cover" />
+            <img v-if="target?.avatar" :src="target.avatar" class="w-10 h-10 rounded-full object-cover" />
+            <div
+              v-else
+              class="w-10 h-10 rounded-full bg-indigo-500/20 border border-indigo-400/30 text-indigo-300 flex items-center justify-center text-xs font-bold"
+            >
+              {{ getAvatarInitials(target?.name) }}
+            </div>
             <div>
               <p class="text-sm font-bold text-white">{{ target?.name }}</p>
               <p class="text-xs text-indigo-400 font-medium">{{ target?.role }}</p>
