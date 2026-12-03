@@ -15,8 +15,13 @@ const {
   selectedProject
 } = storeToRefs(proStore);
 
-const handleCreateProject = (payload: { title: string; category: string; description: string }) => {
-  proStore.addProject(payload);
+const handleCreateProject = async (payload: {
+  title: string;
+  category: string;
+  description: string;
+  dueDate: string | null;
+}) => {
+  await proStore.addProject(payload);
   proStore.closeCreateModal();
 };
 </script>

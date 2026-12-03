@@ -1,18 +1,16 @@
 // frontend/src/stores/useProStore.ts
 import { defineStore } from 'pinia';
 import { ref, computed } from 'vue';
+import {
+  proService,
+  type Project,
+  type Talent,
+  type Opportunity,
+  type ProConnectionItem,
+  type ConnectionPayload
+} from '../services/proService';
 
-// --- INTERFACES: SIDEBAR & PROJECTS ---
-export interface Project {
-  id: number;
-  title: string;
-  category: string;
-  description?: string;
-  icon?: string;
-  isNew?: boolean;
-  progress?: number;
-  dueSoon?: boolean;
-}
+export type { Project, Talent, Opportunity, ProConnectionItem, ConnectionPayload };
 
 export interface TeamChat {
   id: number;
@@ -31,33 +29,6 @@ export interface TeamChat {
   repliesCount?: number;
 }
 
-// --- INTERFACES: MAIN VIEW (TALENTS) ---
-export interface BackendProfile {
-  id: number;
-  userId: number;
-  profileType: string;
-  bio: string;
-}
-
-export interface Talent {
-  id: number;
-  name: string;
-  age: number;
-  role: string;
-  verified: boolean;
-  avatar: string;
-  skills: string[];
-  bio?: string;
-  connected?: boolean;
-}
-
-export interface ConnectionPayload {
-  targetProfileId: number;
-  targetName: string;
-  pitchMessage: string;
-}
-
-// --- INTERFACES: FILTERS ---
 export interface ProFilterState {
   searchQuery: string;
   selectedDomain: string;
@@ -75,10 +46,14 @@ export const useProStore = defineStore('pro', () => {
   const projects = ref<Project[]>([]);
   const chats = ref<TeamChat[]>([]);
   const talents = ref<Talent[]>([]);
+  const opportunities = ref<Opportunity[]>([]);
+  const incomingConnections = ref<ProConnectionItem[]>([]);
+
   const isLoading = ref<boolean>(false);
   const isTalentsLoading = ref<boolean>(false);
+  const isOpportunitiesLoading = ref<boolean>(false);
 
-  // Stări modale & notificări proiecte
+  // Modals & toast notifications
   const isCreateProjectModalOpen = ref<boolean>(false);
   const isAllProjectsModalOpen = ref<boolean>(false);
   const selectedProjectId = ref<number | null>(null);
@@ -86,7 +61,7 @@ export const useProStore = defineStore('pro', () => {
 
   const filters = ref<ProFilterState>({
     searchQuery: '',
-    selectedDomain: 'it',
+    selectedDomain: '',
     selectedSkills: [],
     maxAge: 30,
     maxDistance: 50,
@@ -123,20 +98,43 @@ export const useProStore = defineStore('pro', () => {
 
   const activeChatsCount = computed(() => chats.value.length);
 
+  // Instant client-side responsiveness layered over server-filtered talents
   const filteredTalents = computed(() => {
     return talents.value.filter((talent) => {
+      const q = filters.value.searchQuery.trim().toLowerCase();
       const matchesSearch =
-        filters.value.searchQuery === '' ||
-        talent.name.toLowerCase().includes(filters.value.searchQuery.toLowerCase()) ||
-        talent.role.toLowerCase().includes(filters.value.searchQuery.toLowerCase());
+        q === '' ||
+        talent.name.toLowerCase().includes(q) ||
+        talent.role.toLowerCase().includes(q) ||
+        talent.skills.some((s) => s.toLowerCase().includes(q));
 
-      const matchesAge = talent.age <= filters.value.maxAge;
+      const matchesDomain =
+        filters.value.selectedDomain === '' ||
+        (talent.domain ?? '').toLowerCase() === filters.value.selectedDomain.toLowerCase();
+
+      const matchesAge =
+        talent.age === null || talent.age === undefined
+          ? filters.value.maxAge >= 30
+          : talent.age <= filters.value.maxAge;
+
       const matchesVerified = !filters.value.onlyVerifiedStudents || talent.verified;
+      const matchesInternship =
+        !filters.value.availableForInternship || Boolean(talent.availableForInternship);
+
       const matchesSkills =
         filters.value.selectedSkills.length === 0 ||
-        filters.value.selectedSkills.some((skill) => talent.skills.includes(skill));
+        filters.value.selectedSkills.some((skill) =>
+          talent.skills.some((ts) => ts.toLowerCase() === skill.toLowerCase())
+        );
 
-      return matchesSearch && matchesAge && matchesVerified && matchesSkills;
+      return (
+        matchesSearch &&
+        matchesDomain &&
+        matchesAge &&
+        matchesVerified &&
+        matchesInternship &&
+        matchesSkills
+      );
     });
   });
 
@@ -153,49 +151,61 @@ export const useProStore = defineStore('pro', () => {
   };
 
   const fetchProData = async () => {
+    if (!localStorage.getItem('token')) return;
     isLoading.value = true;
     try {
-      await new Promise((resolve) => setTimeout(resolve, 400));
-      projects.value = [
-        {
-          id: 1,
-          title: 'Collective Project',
-          category: 'Web App',
-          description: 'Aplicație colaborativă pentru studenți cu arhitectură Vue 3, TypeScript și Quarkus.',
-          icon: '💻',
-          isNew: true,
-          progress: 85
-        },
-        {
-          id: 2,
-          title: 'AI Thesis',
-          category: 'Research',
-          description: 'Cercetare și experimente pe modele de învățare automată și analiză geometrică.',
-          icon: '📁',
-          progress: 100
-        },
-        {
-          id: 3,
-          title: 'Cliq Design',
-          category: 'UI/UX',
-          description: 'Sistemul de design unificat pentru lentilele Date, Social și Pro.',
-          icon: '🎨',
-          dueSoon: true,
-          progress: 40
-        }
-      ];
-      chats.value = [
-        { id: 1, name: 'Pavel', message: 'I uploaded the scripts.', avatar: 'https://i.pravatar.cc/150?img=13', unreadCount: 1, role: 'Backend', activityStatus: 'coding', isPinned: true },
-        { id: 2, name: 'DevOps Team', message: 'Server is down!', avatar: 'https://i.pravatar.cc/150?img=33', unreadCount: 5, isUrgent: true, hasMention: true },
-        { id: 3, name: 'Ioana', message: 'Design files updated.', avatar: 'https://i.pravatar.cc/150?img=5', role: 'UI/UX', messageType: 'file', presence: 'focus' },
-        { id: 4, name: 'Andrei', message: 'Weekly sync notes.', avatar: 'https://i.pravatar.cc/150?img=11', presence: 'meeting', repliesCount: 3 }
-      ];
+      const [loadedProjects, loadedOpps, loadedIncoming] = await Promise.all([
+        proService.getProjects(),
+        proService.getOpportunities({ page: 0, size: 30 }),
+        proService.getConnections('incoming')
+      ]);
+      projects.value = loadedProjects;
+      opportunities.value = loadedOpps.items;
+      incomingConnections.value = loadedIncoming;
+    } catch (error) {
+      console.error('Failed to load PRO workspace data:', error);
     } finally {
       isLoading.value = false;
     }
   };
 
-  // Acțiuni proiecte & modale
+  const fetchTalents = async () => {
+    if (!localStorage.getItem('token')) return;
+    isTalentsLoading.value = true;
+    try {
+      const pageResp = await proService.getTalents({
+        q: filters.value.searchQuery,
+        domain: filters.value.selectedDomain,
+        skills: filters.value.selectedSkills,
+        maxAge: filters.value.maxAge,
+        maxDistance: filters.value.maxDistance,
+        availableForInternship: filters.value.availableForInternship,
+        onlyVerifiedStudents: filters.value.onlyVerifiedStudents,
+        page: 0,
+        size: 50
+      });
+      talents.value = pageResp.items;
+    } catch (error) {
+      console.error('Failed to fetch talents:', error);
+    } finally {
+      isTalentsLoading.value = false;
+    }
+  };
+
+  const fetchOpportunities = async () => {
+    if (!localStorage.getItem('token')) return;
+    isOpportunitiesLoading.value = true;
+    try {
+      const pageResp = await proService.getOpportunities({ page: 0, size: 30 });
+      opportunities.value = pageResp.items;
+    } catch (error) {
+      console.error('Failed to fetch opportunities:', error);
+    } finally {
+      isOpportunitiesLoading.value = false;
+    }
+  };
+
+  // Modal controls
   const openCreateModal = () => {
     isCreateProjectModalOpen.value = true;
   };
@@ -220,39 +230,62 @@ export const useProStore = defineStore('pro', () => {
     isAllProjectsModalOpen.value = false;
   };
 
-  const addProject = (payload: { title: string; category: string; description: string }) => {
-    const nextId = projects.value.reduce((max, p) => Math.max(max, p.id), 0) + 1;
-    projects.value.unshift({
-      id: nextId,
-      title: payload.title.trim(),
-      category: payload.category,
-      description: payload.description.trim(),
-      icon: '🚀',
-      isNew: true,
-      progress: 0
-    });
-    triggerToast(`Proiectul „${payload.title.trim()}” a fost adăugat.`);
+  const addProject = async (payload: {
+    title: string;
+    category: string;
+    description: string;
+    dueDate?: string | null;
+  }) => {
+    try {
+      const created = await proService.createProject({
+        title: payload.title.trim(),
+        category: payload.category,
+        description: payload.description.trim(),
+        icon: '🚀',
+        dueDate: payload.dueDate || null
+      });
+      projects.value.unshift(created);
+      triggerToast(`Proiectul „${created.title}” a fost adăugat.`);
+    } catch (error) {
+      console.error('Failed to create project:', error);
+      triggerToast('Nu s-a putut crea proiectul.');
+    }
   };
 
-  const updateProject = (projectId: number, updates: { progress: number; dueSoon: boolean }) => {
-    const target = projects.value.find((p) => p.id === projectId);
-    if (!target) return;
-    target.progress = updates.progress;
-    target.dueSoon = updates.dueSoon;
-    if (updates.progress === 100) {
-      target.dueSoon = false;
+  const updateProject = async (
+    projectId: number,
+    updates: { progress: number; dueSoon: boolean; dueDate?: string | null }
+  ) => {
+    try {
+      const updated = await proService.updateProject(projectId, {
+        progress: updates.progress,
+        dueSoon: updates.dueSoon,
+        dueDate: updates.dueDate
+      });
+      const idx = projects.value.findIndex((p) => p.id === projectId);
+      if (idx !== -1) {
+        projects.value[idx] = updated;
+      }
+      triggerToast(`Progresul pentru „${updated.title}” a fost actualizat la ${updated.progress}%.`);
+    } catch (error) {
+      console.error('Failed to update project:', error);
+      triggerToast('Nu s-a putut actualiza proiectul.');
     }
-    triggerToast(`Progresul pentru „${target.title}” a fost actualizat la ${updates.progress}%.`);
   };
 
-  const deleteProject = (projectId: number) => {
-    const idx = projects.value.findIndex((p) => p.id === projectId);
-    if (idx === -1) return;
-    const [removed] = projects.value.splice(idx, 1);
-    if (selectedProjectId.value === projectId) {
-      selectedProjectId.value = null;
+  const deleteProject = async (projectId: number) => {
+    try {
+      const targetTitle = projects.value.find((p) => p.id === projectId)?.title ?? 'Proiectul';
+      await proService.deleteProject(projectId);
+      projects.value = projects.value.filter((p) => p.id !== projectId);
+      if (selectedProjectId.value === projectId) {
+        selectedProjectId.value = null;
+      }
+      triggerToast(`Proiectul „${targetTitle}” a fost șters.`);
+    } catch (error) {
+      console.error('Failed to delete project:', error);
+      triggerToast('Nu s-a putut șterge proiectul.');
     }
-    triggerToast(`Proiectul „${removed.title}” a fost șters.`);
   };
 
   const markChatAction = (chatId: number) => {
@@ -263,37 +296,83 @@ export const useProStore = defineStore('pro', () => {
     }
   };
 
-  const fetchTalents = async () => {
-    isTalentsLoading.value = true;
+  const sendConnection = async (
+    payload: ConnectionPayload
+  ): Promise<{ success: boolean; message: string }> => {
     try {
-      const response = await fetch('http://localhost:8080/api/profiles/talents');
-      if (!response.ok) throw new Error('Endpoint not available yet');
-      talents.value = await response.json();
-    } catch {
-      talents.value = [
-        { id: 1, name: 'Andreea', age: 21, role: 'Junior UX Designer', verified: true, avatar: 'https://images.unsplash.com/photo-1494790108377-be9c29b29330?w=160&auto=format&fit=crop&q=80', skills: ['Figma', 'UI/UX', 'Research'], bio: 'Passionate about wireframing and interactive prototyping.' },
-        { id: 2, name: 'Vlad', age: 22, role: 'Junior Java Dev', verified: true, avatar: 'https://images.unsplash.com/photo-1539571696357-5a69c17a67c6?w=160&auto=format&fit=crop&q=80', skills: ['Spring', 'Java', 'SQL'], bio: 'Working with relational databases and REST architectures.' },
-        { id: 3, name: 'Elena', age: 20, role: 'Data Analyst Intern', verified: true, avatar: 'https://images.unsplash.com/photo-1517841905240-472988babdf9?w=160&auto=format&fit=crop&q=80', skills: ['Python', 'SQL', 'Analytics'], bio: 'Passionate about data analysis and visualization.' }
-      ];
-    } finally {
-      isTalentsLoading.value = false;
+      await proService.sendConnection(payload);
+      const talent = talents.value.find((t) => t.id === payload.targetProfileId);
+      if (talent) {
+        talent.connected = true;
+        talent.connectionStatus = 'PENDING_OUTGOING';
+      }
+      return {
+        success: true,
+        message: `Solicitarea pentru ${payload.targetName || 'student'} a fost trimisă.`
+      };
+    } catch (error: any) {
+      const msg =
+        error?.response?.data?.message || 'Nu s-a putut trimite solicitarea de conectare.';
+      return { success: false, message: msg };
     }
   };
 
-  const sendConnection = async (payload: ConnectionPayload): Promise<{ success: boolean; message: string }> => {
+  const acceptIncomingConnection = async (connectionId: number) => {
     try {
-      const response = await fetch('http://localhost:8080/api/pro/connect', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload)
-      });
-      if (!response.ok) throw new Error('Network error');
-      return await response.json();
-    } catch {
-      await new Promise((resolve) => setTimeout(resolve, 400));
-      const talent = talents.value.find((t) => t.id === payload.targetProfileId);
-      if (talent) talent.connected = true;
-      return { success: true, message: `Connection request for ${payload.targetName} sent successfully.` };
+      const accepted = await proService.acceptConnection(connectionId);
+      incomingConnections.value = incomingConnections.value.filter((c) => c.id !== connectionId);
+      const talent = talents.value.find((t) => t.userId === accepted.requesterId);
+      if (talent) {
+        talent.connected = true;
+        talent.connectionStatus = 'ACCEPTED';
+      }
+      triggerToast(`Te-ai conectat cu ${accepted.requesterName}!`);
+    } catch (error) {
+      console.error('Failed to accept connection:', error);
+    }
+  };
+
+  const declineIncomingConnection = async (connectionId: number) => {
+    try {
+      await proService.declineConnection(connectionId);
+      incomingConnections.value = incomingConnections.value.filter((c) => c.id !== connectionId);
+    } catch (error) {
+      console.error('Failed to decline connection:', error);
+    }
+  };
+
+  const createOpportunity = async (payload: {
+    title: string;
+    category: string;
+    description: string;
+    organization?: string;
+    domain?: string;
+    tags?: string[];
+  }) => {
+    try {
+      const created = await proService.createOpportunity(payload);
+      opportunities.value.unshift(created);
+      triggerToast(`Oportunitatea „${created.title}” a fost publicată.`);
+    } catch (error) {
+      console.error('Failed to create opportunity:', error);
+      triggerToast('Nu s-a putut publica oportunitatea.');
+    }
+  };
+
+  const applyToOpportunity = async (opportunityId: number) => {
+    const targetJob = opportunities.value.find((j) => j.id === opportunityId);
+    try {
+      await proService.applyToOpportunity(opportunityId);
+      if (targetJob) {
+        targetJob.applied = true;
+        triggerToast(`Aplicația pentru „${targetJob.title}” a fost înregistrată.`);
+      }
+    } catch (error: any) {
+      if (error?.response?.status === 409 && targetJob) {
+        targetJob.applied = true;
+      }
+      const msg = error?.response?.data?.message || 'Nu s-a putut trimite aplicația.';
+      triggerToast(msg);
     }
   };
 
@@ -309,21 +388,25 @@ export const useProStore = defineStore('pro', () => {
   const resetFilters = () => {
     filters.value = {
       searchQuery: '',
-      selectedDomain: 'it',
+      selectedDomain: '',
       selectedSkills: [],
       maxAge: 30,
       maxDistance: 50,
       availableForInternship: false,
       onlyVerifiedStudents: false
     };
+    fetchTalents();
   };
 
   return {
     projects,
     chats,
     talents,
+    opportunities,
+    incomingConnections,
     isLoading,
     isTalentsLoading,
+    isOpportunitiesLoading,
     filters,
     isCreateProjectModalOpen,
     isAllProjectsModalOpen,
@@ -333,6 +416,8 @@ export const useProStore = defineStore('pro', () => {
     activeChatsCount,
     filteredTalents,
     fetchProData,
+    fetchTalents,
+    fetchOpportunities,
     openCreateModal,
     closeCreateModal,
     openProjectModal,
@@ -343,8 +428,11 @@ export const useProStore = defineStore('pro', () => {
     updateProject,
     deleteProject,
     markChatAction,
-    fetchTalents,
     sendConnection,
+    acceptIncomingConnection,
+    declineIncomingConnection,
+    createOpportunity,
+    applyToOpportunity,
     toggleSkill,
     resetFilters
   };
