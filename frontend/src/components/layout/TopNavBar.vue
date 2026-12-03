@@ -587,6 +587,18 @@ onMounted(() => {
 
   syncCachedAvatarError();
   nextTick(measurePillNow);
+  fetchBackendNotifications();
+  notifPollTimer = setInterval(fetchBackendNotifications, 8000);
+  if (typeof window !== 'undefined') {
+    window.addEventListener('focus', fetchBackendNotifications);
+  }
+  if (typeof document !== 'undefined') {
+    document.addEventListener('click', (e: MouseEvent) => {
+      if (isNotificationsOpen.value && notifContainerRef.value && !notifContainerRef.value.contains(e.target as Node)) {
+        isNotificationsOpen.value = false;
+      }
+    });
+  }
 
   if (typeof document !== 'undefined' && 'fonts' in document) {
     void document.fonts.ready
@@ -602,6 +614,13 @@ onUnmounted(() => {
   desktopBtnRefs.clear();
   detachDropdownListeners();
   cancelTransitionEnable();
+  if (notifPollTimer) {
+    clearInterval(notifPollTimer);
+    notifPollTimer = null;
+  }
+  if (typeof window !== 'undefined') {
+    window.removeEventListener('focus', fetchBackendNotifications);
+  }
 
   if (typeof window !== 'undefined') {
     window.removeEventListener('scroll', handleScroll);
