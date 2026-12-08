@@ -37,9 +37,9 @@ const checkCapsLock = (event: KeyboardEvent) => {
 }
 
 const isValidEmail = (emailStr: string) => {
-  const emailRegex = /^[^\s@]+@(gmail\.com|yahoo\.com)$/;
-  return emailRegex.test(emailStr);
-};
+  const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
+  return emailRegex.test(emailStr.trim())
+}
 
 const isAcademicEmail = (emailStr: string) => {
   const domainParts = emailStr.split('@')
@@ -88,10 +88,10 @@ const errors = computed(() => {
   if (!lastName.value.trim()) errs.lastName = 'Last name is required'
   
   if (!personalEmail.value) {
-  errs.personalEmail = 'Personal email is required'
-} else if (!isValidEmail(personalEmail.value)) {
-  errs.personalEmail = 'Must be a valid Gmail or Yahoo address'
-}
+    errs.personalEmail = 'Personal email is required'
+  } else if (!isValidEmail(personalEmail.value)) {
+    errs.personalEmail = 'Please enter a valid email address'
+  }
 
   if (studentEmail.value && !isAcademicEmail(studentEmail.value)) {
   errs.studentEmail = 'Must be a valid university email (.edu, stud.*, etc.)'
@@ -112,42 +112,44 @@ const errors = computed(() => {
   return errs
 })
 
+
 const handleRegister = async () => {
-  // Marcăm toate câmpurile ca fiind atinse pentru a declanșa erorile vizuale
-  Object.keys(touched.value).forEach(key => touched.value[key as keyof typeof touched.value] = true)
+  Object.keys(touched.value).forEach(key => {
+    touched.value[key as keyof typeof touched.value] = true
+  })
 
   const hasErrors = Object.values(errors.value).some(error => error !== '')
-  
+
   if (hasErrors || isLoading.value) return
-  
+
   isLoading.value = true
-  serverError.value = '' // Resetăm orice eroare anterioară de la server
-  
+  serverError.value = ''
+
   try {
-    // Apelăm endpoint-ul de Quarkus
-    const response = await axios.post('http://localhost:8080/api/auth/register', {
-      firstName: firstName.value,
-      lastName: lastName.value,
-      email: personalEmail.value,
-      studentEmail: studentEmail.value || null, // Trimitem null dacă e gol
-      phone: phone.value || null, // Trimitem null dacă e gol
+    const generatedUsername = `${firstName.value.trim()}.${lastName.value.trim()}`
+      .toLowerCase()
+      .replace(/\s+/g, '')
+
+    // Apelăm endpoint-ul de Quarkus prin proxy-ul Vite (/api) pentru a evita problemele de CORS
+    await axios.post('/api/auth/register', {
+      username: generatedUsername,
+      firstName: firstName.value.trim(),
+      lastName: lastName.value.trim(),
+      email: personalEmail.value.trim(),
+      studentEmail: studentEmail.value.trim() || null, // Trimitem null dacă e gol
+      phone: phone.value.trim() || null, // Trimitem null dacă e gol
       password: password.value
     })
 
-    console.log('Cont creat cu succes:', response.data)
-    
-    // După înregistrare cu succes, îl trimitem la login 
-    // (sau direct în dashboard, depinde cum decideți arhitectura)
     router.push('/login')
 
   } catch (error: any) {
     console.error('Eroare la înregistrare:', error)
-    
-    // Gestionarea erorilor venite de la Quarkus
+
     if (axios.isAxiosError(error) && error.response) {
       if (error.response.status === 409) {
-        // Status 409 Conflict = Email-ul există deja în baza de date
-        serverError.value = 'This academic email is already registered.'
+        // Status 409 Conflict = Email-ul sau username-ul există deja în baza de date
+        serverError.value = error.response.data?.message || 'This email is already registered.'
       } else {
         // Alte erori (ex: 400 Bad Request, 500 Server Error)
         serverError.value = error.response.data?.message || 'Something went wrong. Please try again later.'
@@ -156,10 +158,10 @@ const handleRegister = async () => {
       serverError.value = 'Network error. Please check your connection.'
     }
   } finally {
-    // Oprim spinner-ul indiferent dacă a fost succes sau eroare
     isLoading.value = false
   }
 }
+
 </script>
 
 <template>
@@ -216,7 +218,7 @@ const handleRegister = async () => {
           v-model="personalEmail"
           @blur="touched.personalEmail = true"
           type="email" 
-          placeholder="nume@gmail.com sau yahoo.com" 
+          placeholder="name@example.com" 
           :disabled="isLoading"
           class="w-full px-4 py-3 bg-black/20 border rounded-xl text-white placeholder-slate-500 focus:outline-none focus:ring-2 transition-all disabled:opacity-50"
           :class="(touched.personalEmail && errors.personalEmail) ? 'border-rose-500 focus:ring-rose-500' : (touched.personalEmail && !errors.personalEmail) ? 'border-emerald-500/50 focus:ring-emerald-500' : 'border-white/5 focus:ring-indigo-500'"

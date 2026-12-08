@@ -1,62 +1,49 @@
-# backend
+# Cliq Backend (Quarkus + Java 21 + PostgreSQL)
 
-This project uses Quarkus, the Supersonic Subatomic Java Framework.
+## Quick Start (Local Development)
 
-If you want to learn more about Quarkus, please visit its website: <https://quarkus.io/>.
+### 1. Generate Local JWT RSA Keys (one-time)
+Private keys are **not committed** to Git. Generate local dev keys in the gitignored `.certs/` folder:
 
-## Running the application in dev mode
+```bash
+cd backend
+./scripts/generate-jwt-keys.sh
+```
 
-You can run your application in dev mode that enables live coding using:
+In production/staging, set `JWT_PRIVATE_KEY_LOCATION` and `JWT_PUBLIC_KEY_LOCATION` via environment variables.
 
-```shell script
+### 2. Start PostgreSQL & Quarkus Dev Mode
+```bash
+docker compose up -d
+cd backend
 ./mvnw quarkus:dev
 ```
 
-> **_NOTE:_**  Quarkus now ships with a Dev UI, which is available in dev mode only at <http://localhost:8080/q/dev/>.
+- **Swagger UI**: `http://localhost:8080/q/swagger-ui`
+- **OpenAPI Spec**: `http://localhost:8080/q/openapi`
+- **Quarkus Dev UI**: `http://localhost:8080/q/dev`
 
-## Packaging and running the application
+Flyway automatically runs `db/migration/V1__init_core.sql` (and `db/dev-seed/V2__dev_seed_data.sql` in `%dev`).
 
-The application can be packaged using:
+> **Upgrading from pre-Flyway local DB?** If your local `db_proiect` volume still has old tables created by `drop-and-create`, reset the volume once so Flyway can initialize cleanly:
+> ```bash
+> docker compose down -v && docker compose up -d
+> ```
+> Demo accounts seeded in `%dev`: `andreea@example.com`, `vlad@example.com`, `elena@example.com` (password: `DemoPass123!`).
 
-```shell script
-./mvnw package
+### 3. Run Automated Tests
+Tests use **Quarkus Dev Services PostgreSQL** and dynamically generated ephemeral RSA keys (`JwtTestKeyResource`)—no manual DB or key setup required:
+
+```bash
+cd backend
+./mvnw test
 ```
 
-It produces the `quarkus-run.jar` file in the `target/quarkus-app/` directory.
-Be aware that it’s not an _über-jar_ as the dependencies are copied into the `target/quarkus-app/lib/` directory.
+## Package & Migration Ownership (Team of 4)
 
-The application is now runnable using `java -jar target/quarkus-app/quarkus-run.jar`.
+- **Dev 1 (Core/Auth/Profiles/Media)**: `com.proiect.common`, `com.proiect.auth`, `com.proiect.profile`, `com.proiect.media`
+- **Dev 2 (PRO Lens + Notifications)**: `com.proiect.pro`, `com.proiect.notification` (implement `NotificationPublisher`)
+- **Dev 3 (SOCIAL + DATING Lenses)**: `com.proiect.social`, `com.proiect.dating`
+- **Dev 4 (Chat + WebSockets)**: `com.proiect.chat` (implement `ChatProvisioningService` & `RealtimeEventBus`)
 
-If you want to build an _über-jar_, execute the following command:
-
-```shell script
-./mvnw package -Dquarkus.package.jar.type=uber-jar
-```
-
-The application, packaged as an _über-jar_, is now runnable using `java -jar target/*-runner.jar`.
-
-## Creating a native executable
-
-You can create a native executable using:
-
-```shell script
-./mvnw package -Dnative
-```
-
-Or, if you don't have GraalVM installed, you can run the native executable build in a container using:
-
-```shell script
-./mvnw package -Dnative -Dquarkus.native.container-build=true
-```
-
-You can then execute your native executable with: `./target/backend-1.0.0-SNAPSHOT-runner`
-
-If you want to learn more about building native executables, please consult <https://quarkus.io/guides/maven-tooling>.
-
-## Provided Code
-
-### REST
-
-Easily start your REST Web Services
-
-[Related guide section...](https://quarkus.io/guides/getting-started-reactive#reactive-jax-rs-resources)
+> **Flyway Migration Naming**: Use timestamped versions (`VYYYYMMDD_HHMM__short_description.sql`) in `src/main/resources/db/migration/` to avoid version collisions across parallel branches.
