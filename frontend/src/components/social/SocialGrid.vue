@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, nextTick, onUnmounted, useId } from 'vue';
+import { ref, computed, nextTick, onUnmounted, useId } from 'vue';
 import { useRouter } from 'vue-router';
 import { storeToRefs } from 'pinia';
 import {
@@ -47,8 +47,30 @@ let isUnmounted = false;
 const getSafeAvatar = (url?: string | null): string | null =>
   sanitizeSafeUrl(url, { allowBlob: true, allowRelative: true });
 
-const hasValidAvatar = (person: SocialProfile): boolean =>
-  Boolean(getSafeAvatar(person.avatar)) && !failedAvatarIds.value.has(person.id);
+const profileCards = computed(() =>
+  filteredProfiles.value.map((person) => {
+    const safeAvatar = getSafeAvatar(person.avatar);
+    return {
+      person,
+      safeAvatar,
+      hasValidAvatar: Boolean(safeAvatar) && !failedAvatarIds.value.has(person.id),
+      avatarTone: getAvatarTone(person.name),
+      avatarInitials: getAvatarInitials(person.name, 2) || '?',
+    };
+  })
+);
+
+const activeModalAvatar = computed(() => {
+  const modal = activeProfileModal.value;
+  if (!modal) return null;
+  const safeAvatar = getSafeAvatar(modal.avatar);
+  return {
+    safeAvatar,
+    hasValidAvatar: Boolean(safeAvatar) && !failedAvatarIds.value.has(modal.id),
+    avatarTone: getAvatarTone(modal.name),
+    avatarInitials: getAvatarInitials(modal.name, 2) || '?',
+  };
+});
 
 const markAvatarFailed = (id: number) => {
   if (failedAvatarIds.value.has(id)) return;
@@ -199,11 +221,11 @@ onUnmounted(() => {
     </div>
 
     <div
-      v-if="filteredProfiles.length > 0"
+      v-if="profileCards.length > 0"
       class="w-full grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4"
     >
       <article
-        v-for="person in filteredProfiles"
+        v-for="{ person, safeAvatar, hasValidAvatar, avatarTone, avatarInitials } in profileCards"
         :key="person.id"
         class="group rounded-2xl bg-slate-900/65 hover:bg-slate-900/90 border border-white/[0.08] hover:border-emerald-500/35 overflow-hidden transition-colors duration-200 motion-reduce:transition-none flex flex-col justify-between shadow-lg"
       >
@@ -216,8 +238,8 @@ onUnmounted(() => {
               class="block relative w-full h-full text-left cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-emerald-400"
             >
               <img
-                v-if="hasValidAvatar(person)"
-                :src="getSafeAvatar(person.avatar)!"
+                v-if="hasValidAvatar && safeAvatar"
+                :src="safeAvatar"
                 :alt="person.name"
                 loading="lazy"
                 decoding="async"
@@ -230,9 +252,9 @@ onUnmounted(() => {
                 v-else
                 aria-hidden="true"
                 class="w-full h-full flex items-center justify-center text-3xl font-extrabold"
-                :class="getAvatarTone(person.name).surface"
+                :class="avatarTone.surface"
               >
-                {{ getAvatarInitials(person.name, 2) || '?' }}
+                {{ avatarInitials }}
               </span>
 
               <span
@@ -265,12 +287,15 @@ onUnmounted(() => {
                     <span class="text-base font-bold text-white truncate">
                       {{ person.name }}, {{ person.age }}
                     </span>
-                    <BadgeCheck
-                      v-if="person.isVerified"
-                      :size="16"
-                      class="text-emerald-400 shrink-0"
-                      aria-hidden="true"
-                    />
+                    <template v-if="person.isVerified">
+                      <BadgeCheck
+                        :size="16"
+                        class="text-emerald-400 shrink-0"
+                        title="Verified student"
+                        aria-hidden="true"
+                      />
+                      <span class="sr-only">Verified student</span>
+                    </template>
                   </span>
                   <span class="text-xs font-medium text-slate-300 truncate shrink-0">
                     {{ person.roleLabel }}
@@ -390,120 +415,153 @@ onUnmounted(() => {
     </div>
 
     <Teleport to="body">
-      <div
-        v-if="activeProfileModal"
-        class="fixed inset-0 z-[120] bg-slate-950/85 backdrop-blur-sm flex items-center justify-center p-4"
-        @click.self="closeProfileModal(true)"
-      >
+      <Transition name="modal">
         <div
-          ref="modalDialogRef"
-          role="dialog"
-          aria-modal="true"
-          :aria-labelledby="modalTitleId"
-          :aria-describedby="modalDescId"
-          class="w-full max-w-lg rounded-2xl bg-slate-900 border border-slate-800 overflow-hidden shadow-2xl flex flex-col max-h-[90vh]"
+          v-if="activeProfileModal && activeModalAvatar"
+          class="fixed inset-0 z-[120] bg-slate-950/85 backdrop-blur-sm flex items-center justify-center p-4"
+          @click.self="closeProfileModal(true)"
         >
-          <div class="relative w-full bg-slate-950 flex items-center justify-center p-3 border-b border-slate-800/80 min-h-[200px]">
-            <img
-              v-if="hasValidAvatar(activeProfileModal)"
-              :src="getSafeAvatar(activeProfileModal.avatar)!"
-              :alt="activeProfileModal.name"
-              decoding="async"
-              referrerpolicy="no-referrer"
-              draggable="false"
-              @error="markAvatarFailed(activeProfileModal.id)"
-              class="max-h-[55vh] w-auto max-w-full rounded-xl object-contain"
-            />
-            <div
-              v-else
-              aria-hidden="true"
-              class="w-28 h-28 rounded-2xl border flex items-center justify-center text-3xl font-extrabold"
-              :class="[
-                getAvatarTone(activeProfileModal.name).surface,
-                getAvatarTone(activeProfileModal.name).border,
-              ]"
-            >
-              {{ getAvatarInitials(activeProfileModal.name, 2) || '?' }}
+          <div
+            ref="modalDialogRef"
+            role="dialog"
+            aria-modal="true"
+            :aria-labelledby="modalTitleId"
+            :aria-describedby="modalDescId"
+            class="modal-card w-full max-w-lg rounded-2xl bg-slate-900 border border-slate-800 overflow-hidden shadow-2xl flex flex-col max-h-[90vh]"
+          >
+            <div class="relative w-full bg-slate-950 flex items-center justify-center p-3 border-b border-slate-800/80 min-h-[200px]">
+              <img
+                v-if="activeModalAvatar.hasValidAvatar && activeModalAvatar.safeAvatar"
+                :src="activeModalAvatar.safeAvatar"
+                :alt="activeProfileModal.name"
+                decoding="async"
+                referrerpolicy="no-referrer"
+                draggable="false"
+                @error="markAvatarFailed(activeProfileModal.id)"
+                class="max-h-[55vh] w-auto max-w-full rounded-xl object-contain"
+              />
+              <div
+                v-else
+                aria-hidden="true"
+                class="w-28 h-28 rounded-2xl border flex items-center justify-center text-3xl font-extrabold"
+                :class="[activeModalAvatar.avatarTone.surface, activeModalAvatar.avatarTone.border]"
+              >
+                {{ activeModalAvatar.avatarInitials }}
+              </div>
+
+              <button
+                ref="modalCloseBtnRef"
+                type="button"
+                aria-label="Close profile details"
+                @click="closeProfileModal(true)"
+                class="absolute top-3 right-3 p-2 rounded-xl bg-slate-900/90 hover:bg-slate-800 text-slate-200 hover:text-white border border-white/10 transition cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
+              >
+                <X :size="16" aria-hidden="true" />
+              </button>
             </div>
 
-            <button
-              ref="modalCloseBtnRef"
-              type="button"
-              aria-label="Close profile details"
-              @click="closeProfileModal(true)"
-              class="absolute top-3 right-3 p-2 rounded-xl bg-slate-900/90 hover:bg-slate-800 text-slate-200 hover:text-white border border-white/10 transition cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
-            >
-              <X :size="16" aria-hidden="true" />
-            </button>
-          </div>
-
-          <div class="p-5 flex flex-col gap-4 overflow-y-auto">
-            <div class="flex items-start justify-between gap-3">
-              <div>
-                <h3 :id="modalTitleId" class="text-lg font-bold text-white flex items-center gap-1.5">
-                  <span>{{ activeProfileModal.name }}, {{ activeProfileModal.age }}</span>
-                  <BadgeCheck
-                    v-if="activeProfileModal.isVerified"
-                    :size="17"
-                    class="text-emerald-400 shrink-0"
-                    title="Verified student"
-                    aria-hidden="true"
-                  />
-                </h3>
-                <p class="text-xs text-slate-400 mt-0.5 tabular-nums">
-                  {{ activeProfileModal.roleLabel }} · {{ activeProfileModal.distanceKm }} km away
-                </p>
+            <div class="p-5 flex flex-col gap-4 overflow-y-auto">
+              <div class="flex items-start justify-between gap-3">
+                <div>
+                  <h3 :id="modalTitleId" class="text-lg font-bold text-white flex items-center gap-1.5">
+                    <span>{{ activeProfileModal.name }}, {{ activeProfileModal.age }}</span>
+                    <template v-if="activeProfileModal.isVerified">
+                      <BadgeCheck
+                        :size="17"
+                        class="text-emerald-400 shrink-0"
+                        title="Verified student"
+                        aria-hidden="true"
+                      />
+                      <span class="sr-only">Verified student</span>
+                    </template>
+                  </h3>
+                  <p class="text-xs text-slate-400 mt-0.5 tabular-nums">
+                    {{ activeProfileModal.roleLabel }} · {{ activeProfileModal.distanceKm }} km away
+                  </p>
+                </div>
+                <div class="flex gap-1.5 flex-wrap justify-end">
+                  <span
+                    v-for="fac in activeProfileModal.faculties"
+                    :key="fac"
+                    class="px-2 py-0.5 rounded-md text-[10px] font-bold bg-emerald-500/15 text-emerald-300 border border-emerald-500/30"
+                  >
+                    {{ fac }}
+                  </span>
+                </div>
               </div>
-              <div class="flex gap-1.5 flex-wrap justify-end">
+
+              <p :id="modalDescId" class="text-xs text-slate-300 leading-relaxed">
+                {{ activeProfileModal.vibe }}
+              </p>
+
+              <div v-if="activeProfileModal.interests.length > 0" class="flex flex-wrap gap-1.5">
                 <span
-                  v-for="fac in activeProfileModal.faculties"
-                  :key="fac"
-                  class="px-2 py-0.5 rounded-md text-[10px] font-bold bg-emerald-500/15 text-emerald-300 border border-emerald-500/30"
+                  v-for="tag in activeProfileModal.interests"
+                  :key="tag"
+                  class="px-2 py-0.5 rounded-md text-[10px] font-medium bg-slate-800/80 text-slate-300 border border-slate-700/70"
                 >
-                  {{ fac }}
+                  #{{ tag }}
                 </span>
               </div>
-            </div>
 
-            <p :id="modalDescId" class="text-xs text-slate-300 leading-relaxed">
-              {{ activeProfileModal.vibe }}
-            </p>
-
-            <div v-if="activeProfileModal.interests.length > 0" class="flex flex-wrap gap-1.5">
-              <span
-                v-for="tag in activeProfileModal.interests"
-                :key="tag"
-                class="px-2 py-0.5 rounded-md text-[10px] font-medium bg-slate-800/80 text-slate-300 border border-slate-700/70"
-              >
-                #{{ tag }}
-              </span>
-            </div>
-
-            <div class="flex gap-2 pt-1">
-              <button
-                type="button"
-                :aria-pressed="exploreStore.isWaved(activeProfileModal.id)"
-                @click="exploreStore.toggleWave(activeProfileModal.id)"
-                class="flex-1 py-2.5 px-3 rounded-xl font-bold text-xs transition cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
-                :class="
-                  exploreStore.isWaved(activeProfileModal.id)
-                    ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/50'
-                    : 'bg-emerald-500 hover:bg-emerald-400 text-slate-950'
-                "
-              >
-                {{ exploreStore.isWaved(activeProfileModal.id) ? 'Waved ✓' : 'Send Wave' }}
-              </button>
-              <button
-                type="button"
-                @click="handleMessagePerson(activeProfileModal)"
-                class="py-2.5 px-4 rounded-xl bg-slate-800 hover:bg-slate-700 text-white font-semibold text-xs border border-slate-700 transition cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
-              >
-                Open Chat
-              </button>
+              <div class="flex gap-2 pt-1">
+                <button
+                  type="button"
+                  :aria-pressed="exploreStore.isWaved(activeProfileModal.id)"
+                  @click="exploreStore.toggleWave(activeProfileModal.id)"
+                  class="flex-1 py-2.5 px-3 rounded-xl font-bold text-xs transition cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
+                  :class="
+                    exploreStore.isWaved(activeProfileModal.id)
+                      ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/50'
+                      : 'bg-emerald-500 hover:bg-emerald-400 text-slate-950'
+                  "
+                >
+                  {{ exploreStore.isWaved(activeProfileModal.id) ? 'Waved ✓' : 'Send Wave' }}
+                </button>
+                <button
+                  type="button"
+                  @click="handleMessagePerson(activeProfileModal)"
+                  class="py-2.5 px-4 rounded-xl bg-slate-800 hover:bg-slate-700 text-white font-semibold text-xs border border-slate-700 transition cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
+                >
+                  Open Chat
+                </button>
+              </div>
             </div>
           </div>
         </div>
-      </div>
+      </Transition>
     </Teleport>
   </section>
 </template>
+
+<style scoped>
+.modal-enter-active,
+.modal-leave-active {
+  transition: opacity 0.18s ease;
+}
+.modal-enter-from,
+.modal-leave-to {
+  opacity: 0;
+}
+.modal-enter-active .modal-card,
+.modal-leave-active .modal-card {
+  transition: transform 0.22s cubic-bezier(0.25, 1, 0.5, 1);
+}
+.modal-enter-from .modal-card,
+.modal-leave-to .modal-card {
+  transform: scale(0.96) translateY(8px);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .modal-enter-active,
+  .modal-leave-active,
+  .modal-enter-active .modal-card,
+  .modal-leave-active .modal-card {
+    transition: none;
+  }
+  .modal-enter-from .modal-card,
+  .modal-leave-to .modal-card {
+    transform: none;
+  }
+}
+</style>

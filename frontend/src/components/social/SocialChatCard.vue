@@ -63,6 +63,10 @@ const formattedUnread = computed(() =>
   safeUnreadCount.value > 9 ? '9+' : String(safeUnreadCount.value)
 );
 
+const unreadSrLabel = computed(() =>
+  safeUnreadCount.value === 1 ? '1 unread message' : `${safeUnreadCount.value} unread messages`
+);
+
 const formattedTime = computed(() => {
   if (!props.timestamp) return '';
   const date = new Date(props.timestamp);
@@ -269,14 +273,13 @@ const handleSwipeMute = () => {
             <span class="flex gap-1 shrink-0">
               <span
                 v-if="hasMention && safeUnreadCount > 0"
-                aria-label="Unread mention"
                 class="flex items-center justify-center w-[18px] h-[18px] rounded-full bg-rose-500 text-white shadow-[0_0_8px_rgba(244,63,94,0.5)]"
               >
                 <AtSign :size="12" aria-hidden="true" />
+                <span class="sr-only">Unread mention</span>
               </span>
               <span
                 v-else-if="safeUnreadCount > 0"
-                :aria-label="`${safeUnreadCount} unread messages`"
                 class="flex items-center justify-center min-w-[18px] h-[18px] px-1 rounded-full text-[10px] font-bold tabular-nums shadow-[0_0_8px_rgba(16,185,129,0.4)]"
                 :class="
                   isMuted
@@ -284,7 +287,8 @@ const handleSwipeMute = () => {
                     : 'bg-emerald-500 text-slate-950'
                 "
               >
-                {{ formattedUnread }}
+                <span aria-hidden="true">{{ formattedUnread }}</span>
+                <span class="sr-only">{{ unreadSrLabel }}</span>
               </span>
             </span>
           </span>

@@ -1,17 +1,20 @@
 <script setup lang="ts">
 import { onMounted } from 'vue';
+import { useRouter } from 'vue-router';
 import { storeToRefs } from 'pinia';
 import { Users, MessageSquareOff, AlertCircle, RotateCcw } from 'lucide-vue-next';
 import SocialChatCard from './SocialChatCard.vue';
 import SocialGroupCard from './SocialGroupCard.vue';
 import { useSocialStore } from '../../stores/useSocialStore';
 import { useChatStore } from '../../stores/useChatStore';
+import type { ChatEntityId } from '../../types/chat';
 
 const emit = defineEmits<{
   'open-all-groups': [];
   'open-chat': [chatId: number];
 }>();
 
+const router = useRouter();
 const socialStore = useSocialStore();
 const chatStore = useChatStore();
 const { squads, sortedChats, activeFriendsCount, isLoading, error } = storeToRefs(socialStore);
@@ -20,6 +23,15 @@ const { connectionStatus } = storeToRefs(chatStore);
 onMounted(() => {
   void socialStore.fetchSocialData();
 });
+
+const navigateToSocialChat = (targetChatId: ChatEntityId) => {
+  const numericChatId = Number(targetChatId);
+  if (Number.isFinite(numericChatId)) {
+    emit('open-chat', numericChatId);
+  } else {
+    void router.push({ name: 'social-chats', params: { id: String(targetChatId) } });
+  }
+};
 
 const handleOpenAllGroups = () => {
   emit('open-all-groups');
@@ -36,24 +48,24 @@ const handleOpenGroup = (squadId: number) => {
     isGroup: true,
   });
 
-  const numericChatId = Number(targetChatId);
-  if (!Number.isNaN(numericChatId)) {
-    emit('open-chat', numericChatId);
-  }
+  navigateToSocialChat(targetChatId);
 };
 
 const handleOpenChat = (chatId: number) => {
   const selected = sortedChats.value.find((c) => c.id === chatId);
   if (!selected) return;
 
-  const isGroupChat = selected.name.toLowerCase().includes('squad');
+  const isGroupChat =
+    'isGroup' in selected && typeof selected.isGroup === 'boolean'
+      ? selected.isGroup
+      : selected.name.toLowerCase().includes('squad');
+
   const targetChatId = chatStore.openOrCreateFromSocialChat({
     ...selected,
     isGroup: isGroupChat,
   });
 
-  const numericChatId = Number(targetChatId);
-  emit('open-chat', Number.isNaN(numericChatId) ? chatId : numericChatId);
+  navigateToSocialChat(targetChatId);
 };
 </script>
 

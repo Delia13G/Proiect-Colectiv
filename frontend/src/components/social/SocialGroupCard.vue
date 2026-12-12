@@ -96,6 +96,7 @@ const membersLabel = computed(() =>
         <Users :size="10" aria-hidden="true" />
         <span>{{ membersLabel }}</span>
       </span>
+      <span v-if="hasActivity" class="sr-only">New activity</span>
     </span>
   </button>
 
