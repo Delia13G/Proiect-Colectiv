@@ -1,0 +1,34 @@
+import type { AppLens } from '../utils/lensTheme';
+
+export type DailyQuestionType = 'multiple_choice' | 'open_text';
+
+export interface DailyQuestionOption {
+  id: string;
+  label: string;
+  votesCount: number;
+}
+
+export interface DailyQuestionUserAnswer {
+  optionId?: string;
+  text?: string;
+  answeredAt: string;
+}
+
+export interface DailyQuestion {
+  id: string;
+  lens: AppLens;
+  date: string; // YYYY-MM-DD
+  type: DailyQuestionType;
+  prompt: string;
+  subtitle?: string;
+  placeholder?: string;
+  maxLength?: number;
+  options?: DailyQuestionOption[];
+  totalResponses: number;
+  userAnswer: DailyQuestionUserAnswer | null;
+}
+
+export interface SubmitDailyAnswerPayload {
+  optionId?: string;
+  text?: string;
+}

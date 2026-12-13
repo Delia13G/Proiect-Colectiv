@@ -1,18 +1,22 @@
 <script setup lang="ts">
-import { computed, watch } from 'vue';
+import { computed, watch, onUnmounted } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
+import { Sparkles } from 'lucide-vue-next';
 import TopNavBar from './components/layout/TopNavBar.vue';
 import NavigationSidebar from './components/layout/NavigationSidebar.vue';
+import DailyQuestionModal from './components/daily/DailyQuestionModal.vue';
 import { useChatDrafts } from './composables/useChatDrafts';
 import { resetApiAuth } from './services/api';
 import { useChatStore } from './stores/useChatStore';
+import { useDailyQuestionStore } from './stores/useDailyQuestionStore';
 import { useProfileStore } from './stores/useProfileStore';
-import { getChatRouteNameForLens, normalizeLens } from './utils/lensTheme';
+import { getChatRouteNameForLens, getLensTheme, normalizeLens } from './utils/lensTheme';
 import type { ChatLens } from './types/chat';
 
 const route = useRoute();
 const router = useRouter();
 const chatStore = useChatStore();
+const dailyQuestionStore = useDailyQuestionStore();
 const profileStore = useProfileStore();
 const { clearAllDrafts, setDraftUserScope } = useChatDrafts();
 
@@ -20,6 +24,7 @@ watch(
   () => chatStore.currentUserId,
   (userId) => {
     setDraftUserScope(userId);
+    dailyQuestionStore.setUserScope(userId);
   },
   { immediate: true }
 );
@@ -40,6 +45,54 @@ const activeLens = computed<ChatLens>(() => {
   if (route.path.startsWith('/social')) return 'SOCIAL';
   if (route.path.startsWith('/dating')) return 'DATE';
   return 'PRO';
+});
+
+const activeLensTheme = computed(() => getLensTheme(activeLens.value));
+
+const isDailyQuestionAutoOpenRoute = computed(() => {
+  if (hideLayout.value) return false;
+  if (route.name === 'pro-home' || route.name === 'Social') return true;
+  if (route.name === 'dating' && route.query.view !== 'likes') return true;
+  return false;
+});
+
+let dailyAutoOpenTimer: ReturnType<typeof setTimeout> | null = null;
+
+watch(
+  [hideLayout, isDailyQuestionAutoOpenRoute, activeLens],
+  ([layoutHidden, shouldAutoOpen, lens], _prev, onCleanup) => {
+    if (dailyAutoOpenTimer) {
+      clearTimeout(dailyAutoOpenTimer);
+      dailyAutoOpenTimer = null;
+    }
+
+    if (layoutHidden) return;
+
+    if (!shouldAutoOpen) {
+      void dailyQuestionStore.ensureQuestionLoaded(lens);
+      return;
+    }
+
+    dailyAutoOpenTimer = setTimeout(() => {
+      dailyAutoOpenTimer = null;
+      void dailyQuestionStore.maybeAutoOpen(lens);
+    }, 450);
+
+    onCleanup(() => {
+      if (dailyAutoOpenTimer) {
+        clearTimeout(dailyAutoOpenTimer);
+        dailyAutoOpenTimer = null;
+      }
+    });
+  },
+  { immediate: true }
+);
+
+onUnmounted(() => {
+  if (dailyAutoOpenTimer) {
+    clearTimeout(dailyAutoOpenTimer);
+    dailyAutoOpenTimer = null;
+  }
 });
 
 const selectionClass = computed(() => {
@@ -72,6 +125,7 @@ const handleOpenSettings = () => {
 
 const handleLogout = () => {
   chatStore.cleanupResources();
+  dailyQuestionStore.resetState();
   profileStore.clearAllBlobUrls();
   clearAllDrafts();
   resetApiAuth();
@@ -104,6 +158,10 @@ const handleOpenChat = (chatId: number, lens: ChatLens) => {
     name: getChatRouteNameForLens(normalizedLens),
     params: { id: String(chatId) },
   });
+};
+
+const handleOpenDailyQuestion = () => {
+  dailyQuestionStore.openModal(activeLens.value);
 };
 </script>
 
@@ -141,6 +199,7 @@ const handleOpenChat = (chatId: number, lens: ChatLens) => {
         @open-all-groups="handleOpenAllGroups"
         @open-group="handleOpenGroup"
         @open-chat="handleOpenChat"
+        @open-daily-question="handleOpenDailyQuestion"
       />
 
       <main
@@ -156,6 +215,26 @@ const handleOpenChat = (chatId: number, lens: ChatLens) => {
         </router-view>
       </main>
     </div>
+
+    <button
+      v-if="!hideLayout && !isCompactLayout"
+      type="button"
+      @click="handleOpenDailyQuestion"
+      aria-label="Open Daily Question"
+      class="md:hidden fixed bottom-20 right-4 z-40 inline-flex items-center gap-2 rounded-full border px-3.5 py-2.5 text-xs font-semibold shadow-xl backdrop-blur-md transition-colors cursor-pointer outline-none focus-visible:ring-2"
+      :class="[activeLensTheme.soft, activeLensTheme.focusVisibleRing]"
+    >
+      <Sparkles :size="15" aria-hidden="true" />
+      <span>Daily Q</span>
+      <span
+        v-if="dailyQuestionStore.hasUnansweredForLens(activeLens)"
+        aria-hidden="true"
+        class="h-2 w-2 rounded-full"
+        :class="activeLensTheme.badge"
+      />
+    </button>
+
+    <DailyQuestionModal v-if="!hideLayout" />
   </div>
 </template>
 

@@ -8,12 +8,14 @@ import {
   PanelLeftClose,
   Flame,
   Users,
+  Sparkles,
 } from 'lucide-vue-next';
 import UserMiniProfile from './UserMiniProfile.vue';
 import ProSidebarContent from '../pro/ProSidebarContent.vue';
 import SocialSidebarContent from '../social/SocialSidebarContent.vue';
 import DateSidebarContent from '../dating/DateSidebarContent.vue';
 import { useChatStore } from '../../stores/useChatStore';
+import { useDailyQuestionStore } from '../../stores/useDailyQuestionStore';
 import { useProfileStore } from '../../stores/useProfileStore';
 import { getLensTheme, getChatRouteNameForLens } from '../../utils/lensTheme';
 import { DATE_LOOKING_FOR_OPTIONS } from '../../types/profile';
@@ -33,11 +35,13 @@ const emit = defineEmits<{
   'open-chat': [id: number, lens: ChatLens];
   'open-profile': [];
   'open-settings': [];
+  'open-daily-question': [];
 }>();
 
 const route = useRoute();
 const router = useRouter();
 const chatStore = useChatStore();
+const dailyQuestionStore = useDailyQuestionStore();
 const profileStore = useProfileStore();
 
 const isCompactRoute = computed(() => route.meta.compactSidebar === true);
@@ -53,6 +57,10 @@ watch([isCompactRoute, () => props.activeLens, () => route.fullPath], () => {
 const isCollapsed = computed(() => isCompactRoute.value && !isManuallyExpanded.value);
 
 const railTheme = computed(() => getLensTheme(props.activeLens));
+
+const hasUnansweredDailyQuestion = computed(() =>
+  dailyQuestionStore.hasUnansweredForLens(props.activeLens)
+);
 
 const miniProfileName = computed(
   () => profileStore.profile.core.fullName.trim() || chatStore.currentUserName
@@ -229,6 +237,23 @@ onUnmounted(() => {
             class="absolute -bottom-1 -right-1 w-3 h-3 rounded-full bg-emerald-400 border-2 border-slate-950 motion-safe:animate-pulse pointer-events-none"
           />
         </button>
+
+        <button
+          type="button"
+          @click="emit('open-daily-question')"
+          title="Daily Question"
+          aria-label="Open Daily Question"
+          class="relative w-11 h-11 rounded-xl border border-white/5 bg-slate-800/40 text-slate-400 hover:text-white hover:bg-slate-800 flex items-center justify-center transition-colors motion-reduce:transition-none cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-offset-slate-950"
+          :class="railTheme.focusVisibleRing"
+        >
+          <Sparkles :size="19" aria-hidden="true" />
+          <span
+            v-if="hasUnansweredDailyQuestion"
+            aria-hidden="true"
+            class="absolute -top-1 -right-1 w-2.5 h-2.5 rounded-full border-2 border-slate-950 pointer-events-none"
+            :class="railTheme.badge"
+          />
+        </button>
       </nav>
 
       <button
@@ -255,6 +280,33 @@ onUnmounted(() => {
       >
         <span>Collapse sidebar</span>
         <PanelLeftClose :size="15" aria-hidden="true" />
+      </button>
+
+      <button
+        type="button"
+        @click="emit('open-daily-question')"
+        class="w-full shrink-0 flex items-center justify-between gap-2.5 px-3 py-2.5 rounded-xl border text-left transition-colors motion-reduce:transition-none cursor-pointer outline-none focus-visible:ring-2"
+        :class="[
+          railTheme.focusVisibleRing,
+          hasUnansweredDailyQuestion
+            ? railTheme.soft
+            : 'border-white/10 bg-white/[0.03] text-slate-300 hover:bg-white/[0.07]',
+        ]"
+      >
+        <span class="flex items-center gap-2 min-w-0">
+          <Sparkles :size="16" class="shrink-0" :class="railTheme.text" aria-hidden="true" />
+          <span class="text-xs font-semibold truncate">Daily Question</span>
+        </span>
+        <span
+          class="shrink-0 text-[10px] font-bold px-2 py-0.5 rounded-full"
+          :class="
+            hasUnansweredDailyQuestion
+              ? `${railTheme.bg} text-white`
+              : 'bg-white/10 text-slate-400'
+          "
+        >
+          {{ hasUnansweredDailyQuestion ? 'New' : 'Done' }}
+        </span>
       </button>
 
       <transition name="lens-fade" mode="out-in">
