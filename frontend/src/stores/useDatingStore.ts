@@ -8,6 +8,13 @@ export interface Match {
   online?: boolean;
 }
 
+export interface LikedProfile {
+  id: number;
+  name: string;
+  age: number;
+  image: string;
+}
+
 export interface Chat {
   id: number;
   name: string;
@@ -30,14 +37,18 @@ const parseSafeTimestamp = (value?: string | Date): number => {
 };
 
 export const useDatingStore = defineStore('dating', () => {
-  const likesCount = ref<number>(0);
+  const likedProfiles = ref<LikedProfile[]>([]);
   const matches = ref<Match[]>([]);
   const chats = ref<Chat[]>([]);
   const isLoading = ref<boolean>(false);
+  const hasLoaded = ref<boolean>(false);
   const error = ref<string | null>(null);
   const deletingChatIds = ref<Set<number>>(new Set());
+  const newMatchSeq = ref<number>(0);
 
   let fetchRequestSeq = 0;
+
+  const likesCount = computed(() => likedProfiles.value.length);
 
   const sortedChats = computed(() =>
     [...chats.value].sort((a, b) => {
@@ -49,8 +60,10 @@ export const useDatingStore = defineStore('dating', () => {
 
   const unreadChatsCount = computed(() => chats.value.filter((c) => c.unread).length);
 
+  const isDeletingChat = (chatId: number): boolean => deletingChatIds.value.has(chatId);
+
   const fetchSidebarData = async (force = false) => {
-    if (!force && (isLoading.value || (matches.value.length > 0 && chats.value.length > 0))) {
+    if (!force && (isLoading.value || hasLoaded.value)) {
       return;
     }
 
@@ -62,33 +75,52 @@ export const useDatingStore = defineStore('dating', () => {
       await new Promise((resolve) => setTimeout(resolve, 400));
       if (seq !== fetchRequestSeq) return;
 
-      likesCount.value = 14;
-      matches.value = [
-        { id: 1, name: 'Elena', image: 'https://i.pravatar.cc/150?img=1', online: true },
-        { id: 2, name: 'Ioana', image: 'https://i.pravatar.cc/150?img=5', online: false },
-        { id: 3, name: 'Maria', image: 'https://i.pravatar.cc/150?img=9', online: true },
+      likedProfiles.value = [
+        {
+          id: 301,
+          name: 'Elena',
+          age: 21,
+          image: 'https://images.unsplash.com/photo-1531123897727-8f129e1688ce?w=300',
+        },
+        {
+          id: 302,
+          name: 'Alexandra',
+          age: 23,
+          image: 'https://images.unsplash.com/photo-1517841905240-472988babdf9?w=300',
+        },
       ];
+
+      matches.value = [
+        { id: 101, name: 'Elena', image: 'https://i.pravatar.cc/150?img=1', online: true },
+        { id: 102, name: 'Ioana', image: 'https://i.pravatar.cc/150?img=5', online: false },
+        { id: 103, name: 'Maria', image: 'https://i.pravatar.cc/150?img=9', online: true },
+      ];
+
       chats.value = [
         {
-          id: 1,
+          id: 201,
           name: 'Diana',
           message: 'I will call you later.',
           image: 'https://i.pravatar.cc/150?img=12',
           unread: true,
+          online: true,
           timestamp: new Date(),
           isPinned: true,
         },
         {
-          id: 2,
+          id: 202,
           name: 'Andreea',
           message: "Can't wait!",
           image: 'https://i.pravatar.cc/150?img=16',
           unread: false,
+          online: false,
           timestamp: new Date(Date.now() - 3_600_000),
           isMine: true,
           status: 'read',
         },
       ];
+
+      hasLoaded.value = true;
     } catch {
       if (seq !== fetchRequestSeq) return;
       error.value = 'Could not load dating sidebar data. Please try again.';
@@ -96,6 +128,13 @@ export const useDatingStore = defineStore('dating', () => {
       if (seq === fetchRequestSeq) {
         isLoading.value = false;
       }
+    }
+  };
+
+  const markChatAsRead = (chatId: number) => {
+    const target = chats.value.find((c) => c.id === chatId);
+    if (target && target.unread) {
+      target.unread = false;
     }
   };
 
@@ -135,19 +174,42 @@ export const useDatingStore = defineStore('dating', () => {
       return;
     }
     matches.value = [newMatch, ...matches.value];
+    newMatchSeq.value += 1;
+  };
+
+  const likeBack = (profileId: number): Match | null => {
+    const target = likedProfiles.value.find((item) => item.id === profileId);
+    if (!target) return null;
+
+    likedProfiles.value = likedProfiles.value.filter((item) => item.id !== profileId);
+
+    const createdMatch: Match = {
+      id: target.id,
+      name: target.name,
+      image: target.image,
+      online: true,
+    };
+    receiveNewMatch(createdMatch);
+    return createdMatch;
   };
 
   return {
+    likedProfiles,
     likesCount,
     matches,
     chats,
     isLoading,
+    hasLoaded,
     error,
     deletingChatIds,
+    newMatchSeq,
     sortedChats,
     unreadChatsCount,
+    isDeletingChat,
     fetchSidebarData,
+    markChatAsRead,
     deleteChat,
     receiveNewMatch,
+    likeBack,
   };
 });

@@ -1,4 +1,3 @@
-// frontend/src/stores/useProStore.ts
 import { defineStore } from 'pinia';
 import { ref, computed } from 'vue';
 import {
@@ -7,10 +6,18 @@ import {
   type Talent,
   type Opportunity,
   type ProConnectionItem,
-  type ConnectionPayload
+  type ConnectionPayload,
 } from '../services/proService';
+import {
+  getApiErrorMessage,
+  isApiError,
+  isRequestCanceled,
+} from '../services/api';
+import { foldText } from '../utils/text';
 
 export type { Project, Talent, Opportunity, ProConnectionItem, ConnectionPayload };
+
+export type ProToastType = 'success' | 'error';
 
 export interface TeamChat {
   id: number;
@@ -39,10 +46,50 @@ export interface ProFilterState {
   onlyVerifiedStudents: boolean;
 }
 
+const DEFAULT_MAX_AGE = 30;
+const DEFAULT_MAX_DISTANCE = 50;
+const TOAST_DURATION_MS = 4000;
+
+const createDefaultFilters = (): ProFilterState => ({
+  searchQuery: '',
+  selectedDomain: '',
+  selectedSkills: [],
+  maxAge: DEFAULT_MAX_AGE,
+  maxDistance: DEFAULT_MAX_DISTANCE,
+  availableForInternship: false,
+  onlyVerifiedStudents: false,
+});
+
+const parseSafeTimestamp = (value?: string | Date): number => {
+  if (!value) return 0;
+  const ms = value instanceof Date ? value.getTime() : Date.parse(value);
+  return Number.isFinite(ms) ? ms : 0;
+};
+
+const clampProgress = (value: number): number => {
+  if (!Number.isFinite(value)) return 0;
+  return Math.min(100, Math.max(0, Math.round(value)));
+};
+
+const hasStoredAuthToken = (): boolean => {
+  if (typeof localStorage === 'undefined') return false;
+  try {
+    return Boolean(localStorage.getItem('token')?.trim());
+  } catch {
+    return false;
+  }
+};
+
+const extractHttpStatus = (err: unknown): number | null => {
+  if (isApiError(err)) return err.status;
+  if (typeof err === 'object' && err !== null && 'response' in err) {
+    const resp = (err as { response?: { status?: unknown } }).response;
+    if (typeof resp?.status === 'number') return resp.status;
+  }
+  return null;
+};
+
 export const useProStore = defineStore('pro', () => {
-  // ==========================================
-  // STATE
-  // ==========================================
   const projects = ref<Project[]>([]);
   const chats = ref<TeamChat[]>([]);
   const talents = ref<Talent[]>([]);
@@ -53,159 +100,255 @@ export const useProStore = defineStore('pro', () => {
   const isTalentsLoading = ref<boolean>(false);
   const isOpportunitiesLoading = ref<boolean>(false);
 
-  // Modals & toast notifications
+  const error = ref<string | null>(null);
+  const talentsError = ref<string | null>(null);
+  const opportunitiesError = ref<string | null>(null);
+
+  const isMutatingProject = ref<boolean>(false);
+  const isCreatingOpportunity = ref<boolean>(false);
+  const pendingConnectionIds = ref<Set<number>>(new Set());
+  const pendingIncomingIds = ref<Set<number>>(new Set());
+  const pendingOpportunityIds = ref<Set<number>>(new Set());
+
   const isCreateProjectModalOpen = ref<boolean>(false);
   const isAllProjectsModalOpen = ref<boolean>(false);
   const selectedProjectId = ref<number | null>(null);
+
   const proToastMessage = ref<string>('');
+  const proToastType = ref<ProToastType>('success');
+  let toastTimer: ReturnType<typeof setTimeout> | null = null;
 
-  const filters = ref<ProFilterState>({
-    searchQuery: '',
-    selectedDomain: '',
-    selectedSkills: [],
-    maxAge: 30,
-    maxDistance: 50,
-    availableForInternship: false,
-    onlyVerifiedStudents: false
-  });
+  const filters = ref<ProFilterState>(createDefaultFilters());
 
-  // ==========================================
-  // GETTERS
-  // ==========================================
-  const selectedProject = computed<Project | null>(() =>
-    projects.value.find((p) => p.id === selectedProjectId.value) ?? null
+  let proDataSeq = 0;
+  let proDataAbort: AbortController | null = null;
+  let talentsSeq = 0;
+  let talentsAbort: AbortController | null = null;
+  let opportunitiesSeq = 0;
+  let opportunitiesAbort: AbortController | null = null;
+
+  const selectedProject = computed<Project | null>(
+    () => projects.value.find((p) => p.id === selectedProjectId.value) ?? null
   );
 
-  const sortedChats = computed(() => {
-    return [...chats.value].sort((a, b) => {
-      if (a.isPinned && !b.isPinned) return -1;
-      if (!a.isPinned && b.isPinned) return 1;
-      if (a.isUrgent && !b.isUrgent) return -1;
-      if (!a.isUrgent && b.isUrgent) return 1;
-      if (a.hasMention && !b.hasMention) return -1;
-      if (!a.hasMention && b.hasMention) return 1;
+  const sortedChats = computed(() =>
+    [...chats.value].sort((a, b) => {
+      if (a.isPinned !== b.isPinned) return a.isPinned ? -1 : 1;
+      if (a.isUrgent !== b.isUrgent) return a.isUrgent ? -1 : 1;
+      if (a.hasMention !== b.hasMention) return a.hasMention ? -1 : 1;
 
-      const aHasUnread = (a.unreadCount || 0) > 0;
-      const bHasUnread = (b.unreadCount || 0) > 0;
-      if (aHasUnread && !bHasUnread) return -1;
-      if (!aHasUnread && bHasUnread) return 1;
+      const aHasUnread = (a.unreadCount ?? 0) > 0;
+      const bHasUnread = (b.unreadCount ?? 0) > 0;
+      if (aHasUnread !== bHasUnread) return aHasUnread ? -1 : 1;
 
-      const timeA = a.timestamp ? new Date(a.timestamp).getTime() : 0;
-      const timeB = b.timestamp ? new Date(b.timestamp).getTime() : 0;
-      return timeB - timeA;
-    });
-  });
+      return parseSafeTimestamp(b.timestamp) - parseSafeTimestamp(a.timestamp);
+    })
+  );
 
   const activeChatsCount = computed(() => chats.value.length);
 
-  // Instant client-side responsiveness layered over server-filtered talents
+  const activeFiltersCount = computed(() => {
+    let count = 0;
+    if (filters.value.searchQuery.trim() !== '') count++;
+    if (filters.value.selectedDomain.trim() !== '') count++;
+    if (filters.value.selectedSkills.length > 0) count += filters.value.selectedSkills.length;
+    if (filters.value.maxAge < DEFAULT_MAX_AGE) count++;
+    if (filters.value.maxDistance < DEFAULT_MAX_DISTANCE) count++;
+    if (filters.value.availableForInternship) count++;
+    if (filters.value.onlyVerifiedStudents) count++;
+    return count;
+  });
+
   const filteredTalents = computed(() => {
+    const query = foldText(filters.value.searchQuery.trim());
+    const domain = filters.value.selectedDomain.trim().toLowerCase();
+    const selectedSkillsFolded = filters.value.selectedSkills
+      .map((skill) => foldText(skill.trim()))
+      .filter(Boolean);
+
     return talents.value.filter((talent) => {
-      const q = filters.value.searchQuery.trim().toLowerCase();
-      const matchesSearch =
-        q === '' ||
-        talent.name.toLowerCase().includes(q) ||
-        talent.role.toLowerCase().includes(q) ||
-        talent.skills.some((s) => s.toLowerCase().includes(q));
+      if (
+        domain !== '' &&
+        (talent.domain ?? '').trim().toLowerCase() !== domain
+      ) {
+        return false;
+      }
 
-      const matchesDomain =
-        filters.value.selectedDomain === '' ||
-        (talent.domain ?? '').toLowerCase() === filters.value.selectedDomain.toLowerCase();
+      if (talent.age === null || talent.age === undefined) {
+        if (filters.value.maxAge < DEFAULT_MAX_AGE) return false;
+      } else if (talent.age > filters.value.maxAge) {
+        return false;
+      }
 
-      const matchesAge =
-        talent.age === null || talent.age === undefined
-          ? filters.value.maxAge >= 30
-          : talent.age <= filters.value.maxAge;
+      if (
+        talent.distanceKm !== null &&
+        talent.distanceKm !== undefined &&
+        Number.isFinite(filters.value.maxDistance) &&
+        talent.distanceKm > filters.value.maxDistance
+      ) {
+        return false;
+      }
 
-      const matchesVerified = !filters.value.onlyVerifiedStudents || talent.verified;
-      const matchesInternship =
-        !filters.value.availableForInternship || Boolean(talent.availableForInternship);
+      if (filters.value.onlyVerifiedStudents && !talent.verified) {
+        return false;
+      }
 
-      const matchesSkills =
-        filters.value.selectedSkills.length === 0 ||
-        filters.value.selectedSkills.some((skill) =>
-          talent.skills.some((ts) => ts.toLowerCase() === skill.toLowerCase())
+      if (filters.value.availableForInternship && !talent.availableForInternship) {
+        return false;
+      }
+
+      if (selectedSkillsFolded.length > 0) {
+        const talentSkillsFolded = talent.skills.map((s) => foldText(s.trim()));
+        const hasSkill = selectedSkillsFolded.some((skill) =>
+          talentSkillsFolded.includes(skill)
         );
+        if (!hasSkill) return false;
+      }
 
-      return (
-        matchesSearch &&
-        matchesDomain &&
-        matchesAge &&
-        matchesVerified &&
-        matchesInternship &&
-        matchesSkills
-      );
+      if (query) {
+        const matchesName = foldText(talent.name).includes(query);
+        const matchesRole = foldText(talent.role).includes(query);
+        const matchesBio = talent.bio ? foldText(talent.bio).includes(query) : false;
+        const matchesSkill = talent.skills.some((s) => foldText(s).includes(query));
+        if (!matchesName && !matchesRole && !matchesBio && !matchesSkill) {
+          return false;
+        }
+      }
+
+      return true;
     });
   });
 
-  // ==========================================
-  // ACTIONS
-  // ==========================================
-  const triggerToast = (msg: string) => {
+  const isConnecting = (profileId: number): boolean =>
+    pendingConnectionIds.value.has(profileId);
+
+  const isRespondingToConnection = (connectionId: number): boolean =>
+    pendingIncomingIds.value.has(connectionId);
+
+  const isApplyingToOpportunity = (opportunityId: number): boolean =>
+    pendingOpportunityIds.value.has(opportunityId);
+
+  const clearToast = () => {
+    if (toastTimer !== null) {
+      clearTimeout(toastTimer);
+      toastTimer = null;
+    }
+    proToastMessage.value = '';
+  };
+
+  const triggerToast = (msg: string, type: ProToastType = 'success') => {
+    clearToast();
     proToastMessage.value = msg;
-    setTimeout(() => {
-      if (proToastMessage.value === msg) {
-        proToastMessage.value = '';
-      }
-    }, 4000);
+    proToastType.value = type;
+    toastTimer = setTimeout(() => {
+      proToastMessage.value = '';
+      toastTimer = null;
+    }, TOAST_DURATION_MS);
   };
 
   const fetchProData = async () => {
-    if (!localStorage.getItem('token')) return;
+    if (!hasStoredAuthToken()) return;
+
+    proDataAbort?.abort();
+    const controller = new AbortController();
+    proDataAbort = controller;
+
+    const seq = ++proDataSeq;
     isLoading.value = true;
+    error.value = null;
+
     try {
       const [loadedProjects, loadedOpps, loadedIncoming] = await Promise.all([
-        proService.getProjects(),
-        proService.getOpportunities({ page: 0, size: 30 }),
-        proService.getConnections('incoming')
+        proService.getProjects(controller.signal),
+        proService.getOpportunities({ page: 0, size: 30 }, controller.signal),
+        proService.getConnections('incoming', controller.signal),
       ]);
-      projects.value = loadedProjects;
-      opportunities.value = loadedOpps.items;
-      incomingConnections.value = loadedIncoming;
-    } catch (error) {
-      console.error('Failed to load PRO workspace data:', error);
+      if (seq !== proDataSeq) return;
+
+      projects.value = Array.isArray(loadedProjects) ? loadedProjects : [];
+      opportunities.value = Array.isArray(loadedOpps?.items) ? loadedOpps.items : [];
+      incomingConnections.value = Array.isArray(loadedIncoming) ? loadedIncoming : [];
+    } catch (err) {
+      if (seq !== proDataSeq || isRequestCanceled(err)) return;
+      error.value = getApiErrorMessage(err, 'Failed to load PRO workspace data.');
     } finally {
-      isLoading.value = false;
+      if (seq === proDataSeq) {
+        isLoading.value = false;
+        if (proDataAbort === controller) proDataAbort = null;
+      }
     }
   };
 
   const fetchTalents = async () => {
-    if (!localStorage.getItem('token')) return;
+    if (!hasStoredAuthToken()) return;
+
+    talentsAbort?.abort();
+    const controller = new AbortController();
+    talentsAbort = controller;
+
+    const seq = ++talentsSeq;
     isTalentsLoading.value = true;
+    talentsError.value = null;
+
     try {
-      const pageResp = await proService.getTalents({
-        q: filters.value.searchQuery,
-        domain: filters.value.selectedDomain,
-        skills: filters.value.selectedSkills,
-        maxAge: filters.value.maxAge,
-        maxDistance: filters.value.maxDistance,
-        availableForInternship: filters.value.availableForInternship,
-        onlyVerifiedStudents: filters.value.onlyVerifiedStudents,
-        page: 0,
-        size: 50
-      });
-      talents.value = pageResp.items;
-    } catch (error) {
-      console.error('Failed to fetch talents:', error);
+      const pageResp = await proService.getTalents(
+        {
+          q: filters.value.searchQuery,
+          domain: filters.value.selectedDomain,
+          skills: filters.value.selectedSkills,
+          maxAge: filters.value.maxAge,
+          maxDistance: filters.value.maxDistance,
+          availableForInternship: filters.value.availableForInternship,
+          onlyVerifiedStudents: filters.value.onlyVerifiedStudents,
+          page: 0,
+          size: 50,
+        },
+        controller.signal
+      );
+      if (seq !== talentsSeq) return;
+
+      talents.value = Array.isArray(pageResp?.items) ? pageResp.items : [];
+    } catch (err) {
+      if (seq !== talentsSeq || isRequestCanceled(err)) return;
+      talentsError.value = getApiErrorMessage(err, 'Failed to load talent profiles.');
     } finally {
-      isTalentsLoading.value = false;
+      if (seq === talentsSeq) {
+        isTalentsLoading.value = false;
+        if (talentsAbort === controller) talentsAbort = null;
+      }
     }
   };
 
   const fetchOpportunities = async () => {
-    if (!localStorage.getItem('token')) return;
+    if (!hasStoredAuthToken()) return;
+
+    opportunitiesAbort?.abort();
+    const controller = new AbortController();
+    opportunitiesAbort = controller;
+
+    const seq = ++opportunitiesSeq;
     isOpportunitiesLoading.value = true;
+    opportunitiesError.value = null;
+
     try {
-      const pageResp = await proService.getOpportunities({ page: 0, size: 30 });
-      opportunities.value = pageResp.items;
-    } catch (error) {
-      console.error('Failed to fetch opportunities:', error);
+      const pageResp = await proService.getOpportunities(
+        { page: 0, size: 30 },
+        controller.signal
+      );
+      if (seq !== opportunitiesSeq) return;
+
+      opportunities.value = Array.isArray(pageResp?.items) ? pageResp.items : [];
+    } catch (err) {
+      if (seq !== opportunitiesSeq || isRequestCanceled(err)) return;
+      opportunitiesError.value = getApiErrorMessage(err, 'Failed to load opportunities.');
     } finally {
-      isOpportunitiesLoading.value = false;
+      if (seq === opportunitiesSeq) {
+        isOpportunitiesLoading.value = false;
+        if (opportunitiesAbort === controller) opportunitiesAbort = null;
+      }
     }
   };
 
-  // Modal controls
   const openCreateModal = () => {
     isCreateProjectModalOpen.value = true;
   };
@@ -235,56 +378,84 @@ export const useProStore = defineStore('pro', () => {
     category: string;
     description: string;
     dueDate?: string | null;
-  }) => {
+  }): Promise<boolean> => {
+    if (isMutatingProject.value) return false;
+
+    const cleanTitle = payload.title.trim();
+    const cleanDesc = payload.description.trim();
+    if (!cleanTitle || !cleanDesc) return false;
+
+    isMutatingProject.value = true;
     try {
       const created = await proService.createProject({
-        title: payload.title.trim(),
-        category: payload.category,
-        description: payload.description.trim(),
+        title: cleanTitle,
+        category: payload.category.trim(),
+        description: cleanDesc,
         icon: '🚀',
-        dueDate: payload.dueDate || null
+        dueDate: payload.dueDate || null,
       });
-      projects.value.unshift(created);
-      triggerToast(`Proiectul „${created.title}” a fost adăugat.`);
-    } catch (error) {
-      console.error('Failed to create project:', error);
-      triggerToast('Nu s-a putut crea proiectul.');
+      projects.value = [created, ...projects.value];
+      triggerToast(`Project "${created.title}" has been published.`, 'success');
+      return true;
+    } catch (err) {
+      triggerToast(getApiErrorMessage(err, 'Could not create project.'), 'error');
+      return false;
+    } finally {
+      isMutatingProject.value = false;
     }
   };
 
   const updateProject = async (
     projectId: number,
     updates: { progress: number; dueSoon: boolean; dueDate?: string | null }
-  ) => {
+  ): Promise<boolean> => {
+    if (isMutatingProject.value) return false;
+
+    isMutatingProject.value = true;
     try {
       const updated = await proService.updateProject(projectId, {
-        progress: updates.progress,
+        progress: clampProgress(updates.progress),
         dueSoon: updates.dueSoon,
-        dueDate: updates.dueDate
+        dueDate: updates.dueDate || null,
       });
       const idx = projects.value.findIndex((p) => p.id === projectId);
       if (idx !== -1) {
-        projects.value[idx] = updated;
+        const next = [...projects.value];
+        next[idx] = updated;
+        projects.value = next;
       }
-      triggerToast(`Progresul pentru „${updated.title}” a fost actualizat la ${updated.progress}%.`);
-    } catch (error) {
-      console.error('Failed to update project:', error);
-      triggerToast('Nu s-a putut actualiza proiectul.');
+      triggerToast(
+        `Progress for "${updated.title}" updated to ${updated.progress}%.`,
+        'success'
+      );
+      return true;
+    } catch (err) {
+      triggerToast(getApiErrorMessage(err, 'Could not update project.'), 'error');
+      return false;
+    } finally {
+      isMutatingProject.value = false;
     }
   };
 
-  const deleteProject = async (projectId: number) => {
+  const deleteProject = async (projectId: number): Promise<boolean> => {
+    if (isMutatingProject.value) return false;
+
+    isMutatingProject.value = true;
     try {
-      const targetTitle = projects.value.find((p) => p.id === projectId)?.title ?? 'Proiectul';
+      const targetTitle =
+        projects.value.find((p) => p.id === projectId)?.title ?? 'Project';
       await proService.deleteProject(projectId);
       projects.value = projects.value.filter((p) => p.id !== projectId);
       if (selectedProjectId.value === projectId) {
         selectedProjectId.value = null;
       }
-      triggerToast(`Proiectul „${targetTitle}” a fost șters.`);
-    } catch (error) {
-      console.error('Failed to delete project:', error);
-      triggerToast('Nu s-a putut șterge proiectul.');
+      triggerToast(`Project "${targetTitle}" was deleted.`, 'success');
+      return true;
+    } catch (err) {
+      triggerToast(getApiErrorMessage(err, 'Could not delete project.'), 'error');
+      return false;
+    } finally {
+      isMutatingProject.value = false;
     }
   };
 
@@ -299,45 +470,102 @@ export const useProStore = defineStore('pro', () => {
   const sendConnection = async (
     payload: ConnectionPayload
   ): Promise<{ success: boolean; message: string }> => {
+    const targetId = payload.targetProfileId;
+    if (pendingConnectionIds.value.has(targetId)) {
+      return { success: false, message: 'Connection request is already in progress.' };
+    }
+
+    const cleanPitch = payload.pitchMessage.trim();
+    if (!cleanPitch) {
+      return { success: false, message: 'Please enter a short pitch message.' };
+    }
+
+    const nextPending = new Set(pendingConnectionIds.value);
+    nextPending.add(targetId);
+    pendingConnectionIds.value = nextPending;
+
     try {
-      await proService.sendConnection(payload);
-      const talent = talents.value.find((t) => t.id === payload.targetProfileId);
+      await proService.sendConnection({
+        ...payload,
+        pitchMessage: cleanPitch,
+      });
+      const talent = talents.value.find((t) => t.id === targetId);
       if (talent) {
         talent.connected = true;
         talent.connectionStatus = 'PENDING_OUTGOING';
       }
-      return {
-        success: true,
-        message: `Solicitarea pentru ${payload.targetName || 'student'} a fost trimisă.`
-      };
-    } catch (error: any) {
-      const msg =
-        error?.response?.data?.message || 'Nu s-a putut trimite solicitarea de conectare.';
-      return { success: false, message: msg };
+      const message = `Connection request sent to ${payload.targetName || 'student'}.`;
+      triggerToast(message, 'success');
+      return { success: true, message };
+    } catch (err) {
+      if (extractHttpStatus(err) === 409) {
+        const talent = talents.value.find((t) => t.id === targetId);
+        if (talent) {
+          talent.connected = true;
+          talent.connectionStatus = 'PENDING_OUTGOING';
+        }
+      }
+      const message = getApiErrorMessage(err, 'Could not send connection request.');
+      triggerToast(message, 'error');
+      return { success: false, message };
+    } finally {
+      const cleared = new Set(pendingConnectionIds.value);
+      cleared.delete(targetId);
+      pendingConnectionIds.value = cleared;
     }
   };
 
-  const acceptIncomingConnection = async (connectionId: number) => {
+  const acceptIncomingConnection = async (
+    connectionId: number
+  ): Promise<ProConnectionItem | null> => {
+    if (pendingIncomingIds.value.has(connectionId)) return null;
+
+    const nextPending = new Set(pendingIncomingIds.value);
+    nextPending.add(connectionId);
+    pendingIncomingIds.value = nextPending;
+
     try {
       const accepted = await proService.acceptConnection(connectionId);
-      incomingConnections.value = incomingConnections.value.filter((c) => c.id !== connectionId);
+      incomingConnections.value = incomingConnections.value.filter(
+        (c) => c.id !== connectionId
+      );
       const talent = talents.value.find((t) => t.userId === accepted.requesterId);
       if (talent) {
         talent.connected = true;
         talent.connectionStatus = 'ACCEPTED';
       }
-      triggerToast(`Te-ai conectat cu ${accepted.requesterName}!`);
-    } catch (error) {
-      console.error('Failed to accept connection:', error);
+      triggerToast(`You are now connected with ${accepted.requesterName}!`, 'success');
+      return accepted;
+    } catch (err) {
+      triggerToast(getApiErrorMessage(err, 'Could not accept connection request.'), 'error');
+      return null;
+    } finally {
+      const cleared = new Set(pendingIncomingIds.value);
+      cleared.delete(connectionId);
+      pendingIncomingIds.value = cleared;
     }
   };
 
-  const declineIncomingConnection = async (connectionId: number) => {
+  const declineIncomingConnection = async (connectionId: number): Promise<boolean> => {
+    if (pendingIncomingIds.value.has(connectionId)) return false;
+
+    const nextPending = new Set(pendingIncomingIds.value);
+    nextPending.add(connectionId);
+    pendingIncomingIds.value = nextPending;
+
     try {
       await proService.declineConnection(connectionId);
-      incomingConnections.value = incomingConnections.value.filter((c) => c.id !== connectionId);
-    } catch (error) {
-      console.error('Failed to decline connection:', error);
+      incomingConnections.value = incomingConnections.value.filter(
+        (c) => c.id !== connectionId
+      );
+      return true;
+    } catch (err) {
+      triggerToast(getApiErrorMessage(err, 'Could not decline connection request.'), 'error');
+      return false;
+    } finally {
+      const cleared = new Set(pendingIncomingIds.value);
+      cleared.delete(connectionId);
+      pendingIncomingIds.value = cleared;
     }
   };
 
@@ -348,54 +576,89 @@ export const useProStore = defineStore('pro', () => {
     organization?: string;
     domain?: string;
     tags?: string[];
-  }) => {
+  }): Promise<boolean> => {
+    if (isCreatingOpportunity.value) return false;
+
+    const cleanTitle = payload.title.trim();
+    const cleanDesc = payload.description.trim();
+    if (!cleanTitle || !cleanDesc) return false;
+
+    isCreatingOpportunity.value = true;
     try {
-      const created = await proService.createOpportunity(payload);
-      opportunities.value.unshift(created);
-      triggerToast(`Oportunitatea „${created.title}” a fost publicată.`);
-    } catch (error) {
-      console.error('Failed to create opportunity:', error);
-      triggerToast('Nu s-a putut publica oportunitatea.');
+      const created = await proService.createOpportunity({
+        ...payload,
+        title: cleanTitle,
+        description: cleanDesc,
+      });
+      opportunities.value = [created, ...opportunities.value];
+      triggerToast(`Opportunity "${created.title}" has been published.`, 'success');
+      return true;
+    } catch (err) {
+      triggerToast(getApiErrorMessage(err, 'Could not publish opportunity.'), 'error');
+      return false;
+    } finally {
+      isCreatingOpportunity.value = false;
     }
   };
 
-  const applyToOpportunity = async (opportunityId: number) => {
+  const applyToOpportunity = async (
+    opportunityId: number,
+    message?: string
+  ): Promise<boolean> => {
+    if (pendingOpportunityIds.value.has(opportunityId)) return false;
+
     const targetJob = opportunities.value.find((j) => j.id === opportunityId);
+    const nextPending = new Set(pendingOpportunityIds.value);
+    nextPending.add(opportunityId);
+    pendingOpportunityIds.value = nextPending;
+
     try {
-      await proService.applyToOpportunity(opportunityId);
+      await proService.applyToOpportunity(opportunityId, message);
       if (targetJob) {
         targetJob.applied = true;
-        triggerToast(`Aplicația pentru „${targetJob.title}” a fost înregistrată.`);
+        triggerToast(`Application submitted for "${targetJob.title}".`, 'success');
+      } else {
+        triggerToast('Application submitted.', 'success');
       }
-    } catch (error: any) {
-      if (error?.response?.status === 409 && targetJob) {
+      return true;
+    } catch (err) {
+      if (extractHttpStatus(err) === 409 && targetJob) {
         targetJob.applied = true;
       }
-      const msg = error?.response?.data?.message || 'Nu s-a putut trimite aplicația.';
-      triggerToast(msg);
+      triggerToast(getApiErrorMessage(err, 'Could not submit application.'), 'error');
+      return false;
+    } finally {
+      const cleared = new Set(pendingOpportunityIds.value);
+      cleared.delete(opportunityId);
+      pendingOpportunityIds.value = cleared;
     }
   };
 
   const toggleSkill = (skill: string) => {
-    const idx = filters.value.selectedSkills.indexOf(skill);
+    const cleaned = skill.trim();
+    if (!cleaned) return;
+    const folded = foldText(cleaned);
+    const idx = filters.value.selectedSkills.findIndex((s) => foldText(s) === folded);
     if (idx > -1) {
       filters.value.selectedSkills.splice(idx, 1);
     } else {
-      filters.value.selectedSkills.push(skill);
+      filters.value.selectedSkills.push(cleaned);
     }
   };
 
   const resetFilters = () => {
-    filters.value = {
-      searchQuery: '',
-      selectedDomain: '',
-      selectedSkills: [],
-      maxAge: 30,
-      maxDistance: 50,
-      availableForInternship: false,
-      onlyVerifiedStudents: false
-    };
-    fetchTalents();
+    filters.value = createDefaultFilters();
+    void fetchTalents();
+  };
+
+  const cleanupRequests = () => {
+    clearToast();
+    proDataAbort?.abort();
+    proDataAbort = null;
+    talentsAbort?.abort();
+    talentsAbort = null;
+    opportunitiesAbort?.abort();
+    opportunitiesAbort = null;
   };
 
   return {
@@ -407,14 +670,29 @@ export const useProStore = defineStore('pro', () => {
     isLoading,
     isTalentsLoading,
     isOpportunitiesLoading,
+    error,
+    talentsError,
+    opportunitiesError,
+    isMutatingProject,
+    isCreatingOpportunity,
+    pendingConnectionIds,
+    pendingIncomingIds,
+    pendingOpportunityIds,
     filters,
     isCreateProjectModalOpen,
     isAllProjectsModalOpen,
     selectedProject,
     proToastMessage,
+    proToastType,
     sortedChats,
     activeChatsCount,
+    activeFiltersCount,
     filteredTalents,
+    isConnecting,
+    isRespondingToConnection,
+    isApplyingToOpportunity,
+    triggerToast,
+    clearToast,
     fetchProData,
     fetchTalents,
     fetchOpportunities,
@@ -434,6 +712,7 @@ export const useProStore = defineStore('pro', () => {
     createOpportunity,
     applyToOpportunity,
     toggleSkill,
-    resetFilters
+    resetFilters,
+    cleanupRequests,
   };
 });

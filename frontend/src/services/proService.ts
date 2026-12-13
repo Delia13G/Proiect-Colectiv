@@ -106,48 +106,83 @@ export interface TalentFilterParams {
   size?: number;
 }
 
+const encodeId = (id: number): string => encodeURIComponent(String(id));
+
 export const proService = {
-  async getTalents(filters?: TalentFilterParams): Promise<PageResponse<Talent>> {
+  async getTalents(
+    filters?: TalentFilterParams,
+    signal?: AbortSignal
+  ): Promise<PageResponse<Talent>> {
     const params: Record<string, string | number | boolean> = {};
     if (filters) {
-      if (filters.q && filters.q.trim() !== '') params.q = filters.q.trim();
-      if (filters.domain && filters.domain.trim() !== '') params.domain = filters.domain.trim();
-      if (filters.skills && filters.skills.length > 0) params.skills = filters.skills.join(',');
-      if (filters.maxAge !== undefined) params.maxAge = filters.maxAge;
-      if (filters.maxDistance !== undefined) params.maxDistance = filters.maxDistance;
+      const q = filters.q?.trim();
+      if (q) params.q = q;
+
+      const domain = filters.domain?.trim();
+      if (domain) params.domain = domain;
+
+      const skills = filters.skills?.map((s) => s.trim()).filter(Boolean) ?? [];
+      if (skills.length > 0) params.skills = skills.join(',');
+
+      if (typeof filters.maxAge === 'number' && Number.isFinite(filters.maxAge)) {
+        params.maxAge = filters.maxAge;
+      }
+      if (typeof filters.maxDistance === 'number' && Number.isFinite(filters.maxDistance)) {
+        params.maxDistance = filters.maxDistance;
+      }
       if (filters.availableForInternship) params.availableForInternship = true;
       if (filters.onlyVerifiedStudents) params.onlyVerifiedStudents = true;
-      if (filters.page !== undefined) params.page = filters.page;
-      if (filters.size !== undefined) params.size = filters.size;
+      if (typeof filters.page === 'number' && Number.isFinite(filters.page)) {
+        params.page = filters.page;
+      }
+      if (typeof filters.size === 'number' && Number.isFinite(filters.size)) {
+        params.size = filters.size;
+      }
     }
-    const { data } = await api.get<PageResponse<Talent>>('/api/pro/talents', { params });
+
+    const { data } = await api.get<PageResponse<Talent>>('/api/pro/talents', {
+      params,
+      signal,
+    });
     return data;
   },
 
   async sendConnection(payload: ConnectionPayload): Promise<ProConnectionItem> {
-    const { data } = await api.post<ProConnectionItem>('/api/pro/connect', payload);
+    const { data } = await api.post<ProConnectionItem>('/api/pro/connect', {
+      ...payload,
+      targetName: payload.targetName?.trim() || undefined,
+      pitchMessage: payload.pitchMessage.trim(),
+    });
     return data;
   },
 
-  async getConnections(type: 'incoming' | 'outgoing' | 'accepted' = 'incoming'): Promise<ProConnectionItem[]> {
+  async getConnections(
+    type: 'incoming' | 'outgoing' | 'accepted' = 'incoming',
+    signal?: AbortSignal
+  ): Promise<ProConnectionItem[]> {
     const { data } = await api.get<ProConnectionItem[]>('/api/pro/connections', {
-      params: { type }
+      params: { type },
+      signal,
     });
     return data;
   },
 
   async acceptConnection(connectionId: number): Promise<ProConnectionItem> {
-    const { data } = await api.put<ProConnectionItem>(`/api/pro/connections/${connectionId}/accept`);
+    const { data } = await api.put<ProConnectionItem>(
+      `/api/pro/connections/${encodeId(connectionId)}/accept`
+    );
     return data;
   },
 
   async declineConnection(connectionId: number): Promise<ProConnectionItem> {
-    const { data } = await api.put<ProConnectionItem>(`/api/pro/connections/${connectionId}/decline`);
+    const { data } = await api.put<ProConnectionItem>(
+      `/api/pro/connections/${encodeId(connectionId)}/decline`
+    );
     return data;
   },
 
-  async getProjects(): Promise<Project[]> {
-    const { data } = await api.get<Project[]>('/api/pro/projects');
+  async getProjects(signal?: AbortSignal): Promise<Project[]> {
+    const { data } = await api.get<Project[]>('/api/pro/projects', { signal });
     return data;
   },
 
@@ -159,7 +194,13 @@ export const proService = {
     dueDate?: string | null;
     dueSoon?: boolean;
   }): Promise<Project> {
-    const { data } = await api.post<Project>('/api/pro/projects', payload);
+    const { data } = await api.post<Project>('/api/pro/projects', {
+      ...payload,
+      title: payload.title.trim(),
+      category: payload.category.trim(),
+      description: payload.description?.trim() ?? '',
+      dueDate: payload.dueDate || null,
+    });
     return data;
   },
 
@@ -175,35 +216,64 @@ export const proService = {
       dueSoon?: boolean;
     }
   ): Promise<Project> {
-    const { data } = await api.put<Project>(`/api/pro/projects/${projectId}`, payload);
+    const { data } = await api.put<Project>(
+      `/api/pro/projects/${encodeId(projectId)}`,
+      payload
+    );
     return data;
   },
 
   async deleteProject(projectId: number): Promise<void> {
-    await api.delete(`/api/pro/projects/${projectId}`);
+    await api.delete(`/api/pro/projects/${encodeId(projectId)}`);
   },
 
-  async addProjectMember(projectId: number, userId: number, role = 'MEMBER'): Promise<Project> {
-    const { data } = await api.post<Project>(`/api/pro/projects/${projectId}/members`, {
-      userId,
-      role
-    });
+  async addProjectMember(
+    projectId: number,
+    userId: number,
+    role = 'MEMBER'
+  ): Promise<Project> {
+    const { data } = await api.post<Project>(
+      `/api/pro/projects/${encodeId(projectId)}/members`,
+      { userId, role }
+    );
     return data;
   },
 
   async removeProjectMember(projectId: number, userId: number): Promise<void> {
-    await api.delete(`/api/pro/projects/${projectId}/members/${userId}`);
+    await api.delete(
+      `/api/pro/projects/${encodeId(projectId)}/members/${encodeId(userId)}`
+    );
   },
 
-  async getOpportunities(params?: {
-    q?: string;
-    category?: string;
-    domain?: string;
-    page?: number;
-    size?: number;
-  }): Promise<PageResponse<Opportunity>> {
+  async getOpportunities(
+    params?: {
+      q?: string;
+      category?: string;
+      domain?: string;
+      page?: number;
+      size?: number;
+    },
+    signal?: AbortSignal
+  ): Promise<PageResponse<Opportunity>> {
+    const cleanParams: Record<string, string | number> = {};
+    if (params) {
+      const q = params.q?.trim();
+      if (q) cleanParams.q = q;
+      const category = params.category?.trim();
+      if (category) cleanParams.category = category;
+      const domain = params.domain?.trim();
+      if (domain) cleanParams.domain = domain;
+      if (typeof params.page === 'number' && Number.isFinite(params.page)) {
+        cleanParams.page = params.page;
+      }
+      if (typeof params.size === 'number' && Number.isFinite(params.size)) {
+        cleanParams.size = params.size;
+      }
+    }
+
     const { data } = await api.get<PageResponse<Opportunity>>('/api/pro/opportunities', {
-      params
+      params: cleanParams,
+      signal,
     });
     return data;
   },
@@ -216,14 +286,22 @@ export const proService = {
     domain?: string;
     tags?: string[];
   }): Promise<Opportunity> {
-    const { data } = await api.post<Opportunity>('/api/pro/opportunities', payload);
+    const { data } = await api.post<Opportunity>('/api/pro/opportunities', {
+      ...payload,
+      title: payload.title.trim(),
+      category: payload.category.trim(),
+      description: payload.description.trim(),
+      organization: payload.organization?.trim() || undefined,
+      domain: payload.domain?.trim() || undefined,
+      tags: payload.tags?.map((t) => t.trim()).filter(Boolean) ?? [],
+    });
     return data;
   },
 
   async applyToOpportunity(opportunityId: number, message?: string): Promise<void> {
-    await api.post(`/api/pro/opportunities/${opportunityId}/apply`, {
-      message: message || null,
-      resumeMediaId: null
+    await api.post(`/api/pro/opportunities/${encodeId(opportunityId)}/apply`, {
+      message: message?.trim() || null,
+      resumeMediaId: null,
     });
-  }
+  },
 };

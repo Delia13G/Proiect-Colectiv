@@ -1,139 +1,72 @@
-
 <script setup lang="ts">
-import {
-  Heart,
-  X,
-  Star,
-  RotateCcw
-} from 'lucide-vue-next'
+import { Heart, X, Star, RotateCcw } from 'lucide-vue-next';
 
-const props = defineProps<{
-  canUndo: boolean
-  disabled?: boolean
-}>()
+withDefaults(
+  defineProps<{
+    canUndo: boolean;
+    disabled?: boolean;
+  }>(),
+  {
+    disabled: false,
+  }
+);
 
 const emit = defineEmits<{
-  (event: 'pass'): void
-  (event: 'like'): void
-  (event: 'super-like'): void
-  (event: 'undo'): void
-}>()
+  pass: [];
+  like: [];
+  'super-like': [];
+  undo: [];
+}>();
 </script>
 
 <template>
-  <div class="action-buttons">
-
-    <!-- UNDO -->
+  <div
+    role="group"
+    aria-label="Discovery actions"
+    class="mt-5 flex items-center justify-center gap-3.5 sm:gap-5"
+  >
     <button
-      class="action-btn undo-btn"
+      type="button"
+      aria-label="Undo last action"
       title="Undo"
       :disabled="!canUndo || disabled"
       @click="emit('undo')"
+      class="flex h-12 w-12 items-center justify-center rounded-full bg-amber-400 text-slate-900 shadow-md transition-[transform,box-shadow,background-color] duration-200 motion-reduce:transition-none motion-reduce:transform-none enabled:hover:scale-110 enabled:hover:bg-amber-300 enabled:active:scale-95 cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-amber-300 focus-visible:ring-offset-2 focus-visible:ring-offset-slate-950 disabled:opacity-35 disabled:cursor-not-allowed"
     >
-      <RotateCcw :size="21" />
+      <RotateCcw :size="21" aria-hidden="true" />
     </button>
 
-    <!-- PASS -->
     <button
-      class="action-btn pass-btn"
+      type="button"
+      aria-label="Pass"
       title="Pass"
       :disabled="disabled"
       @click="emit('pass')"
+      class="flex h-14 w-14 items-center justify-center rounded-full bg-slate-700 text-white shadow-md transition-[transform,box-shadow,background-color] duration-200 motion-reduce:transition-none motion-reduce:transform-none enabled:hover:scale-110 enabled:hover:bg-rose-600 enabled:active:scale-95 cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-rose-400 focus-visible:ring-offset-2 focus-visible:ring-offset-slate-950 disabled:opacity-35 disabled:cursor-not-allowed"
     >
-      <X :size="29" />
+      <X :size="28" aria-hidden="true" />
     </button>
 
-    <!-- SUPER LIKE -->
     <button
-      class="action-btn superlike-btn"
+      type="button"
+      aria-label="Super Like"
       title="Super Like"
       :disabled="disabled"
       @click="emit('super-like')"
+      class="flex h-12 w-12 items-center justify-center rounded-full bg-sky-600 text-white shadow-md transition-[transform,box-shadow,background-color] duration-200 motion-reduce:transition-none motion-reduce:transform-none enabled:hover:scale-110 enabled:hover:bg-sky-500 enabled:active:scale-95 cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-sky-400 focus-visible:ring-offset-2 focus-visible:ring-offset-slate-950 disabled:opacity-35 disabled:cursor-not-allowed"
     >
-      <Star :size="21" />
+      <Star :size="21" aria-hidden="true" />
     </button>
 
-    <!-- LIKE -->
     <button
-      class="action-btn like-btn"
+      type="button"
+      aria-label="Like"
       title="Like"
       :disabled="disabled"
       @click="emit('like')"
+      class="flex h-14 w-14 items-center justify-center rounded-full bg-rose-600 text-white shadow-[0_0_20px_rgba(225,29,72,0.4)] transition-[transform,box-shadow,background-color] duration-200 motion-reduce:transition-none motion-reduce:transform-none enabled:hover:scale-110 enabled:hover:bg-rose-500 enabled:hover:shadow-[0_0_30px_rgba(225,29,72,0.7)] enabled:active:scale-95 cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-rose-400 focus-visible:ring-offset-2 focus-visible:ring-offset-slate-950 disabled:opacity-35 disabled:cursor-not-allowed"
     >
-      <Heart :size="28" />
+      <Heart :size="27" aria-hidden="true" />
     </button>
-
   </div>
 </template>
-
-<style scoped>
-.action-buttons {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 20px;
-  margin-top: 22px;
-}
-
-.action-btn {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  border: none;
-  border-radius: 50%;
-  cursor: pointer;
-  transition: transform 0.2s, box-shadow 0.2s;
-}
-
-.action-btn:hover:not(:disabled) {
-  transform: scale(1.12);
-}
-
-.action-btn:disabled {
-  opacity: 0.35;
-  cursor: not-allowed;
-}
-
-.undo-btn {
-  width: 48px;
-  height: 48px;
-  background: #fbbf24;
-  color: #222;
-}
-
-.pass-btn {
-  width: 58px;
-  height: 58px;
-  background: #454657;
-  color: white;
-}
-
-.pass-btn:hover:not(:disabled) {
-  background: #e11d48;
-}
-
-.superlike-btn {
-  width: 48px;
-  height: 48px;
-  background: #168bd5;
-  color: white;
-}
-
-.like-btn {
-  width: 58px;
-  height: 58px;
-  background: #e11d48;
-  color: white;
-  box-shadow: 0 0 20px rgba(225,29,72,0.4);
-}
-
-.like-btn:hover:not(:disabled) {
-  box-shadow: 0 0 30px rgba(225,29,72,0.7);
-}
-
-@media (max-width: 550px) {
-  .action-buttons {
-    gap: 13px;
-  }
-}
-</style>

@@ -1,6 +1,5 @@
-<!-- frontend/src/components/pro/ProSidebarContent.vue -->
 <script setup lang="ts">
-import { computed, onMounted } from 'vue';
+import { computed, onMounted, useId } from 'vue';
 import { useRouter, useRoute } from 'vue-router';
 import { storeToRefs } from 'pinia';
 import {
@@ -11,14 +10,18 @@ import {
   ChevronRight,
   Compass,
   MessageSquare,
+  AlertCircle,
+  RotateCcw,
 } from 'lucide-vue-next';
 import { useLocalStorage } from '@vueuse/core';
 import ProProjectCard from './ProProjectCard.vue';
 import ProChatCard from './ProChatCard.vue';
 import { useProStore } from '../../stores/useProStore';
 import { useChatStore } from '../../stores/useChatStore';
+import type { ChatEntityId, ChatPresenceStatus } from '../../types/chat';
 
 type ProCardRole = 'Backend' | 'Frontend' | 'UI/UX' | 'Team Lead';
+type ProCardPresence = 'online' | 'meeting' | 'focus' | 'offline';
 
 const resolveProCardRole = (
   rawRole?: string,
@@ -41,39 +44,69 @@ const resolveProCardRole = (
   return undefined;
 };
 
+const resolveProPresence = (status?: ChatPresenceStatus | null): ProCardPresence => {
+  if (status === 'online') return 'online';
+  if (status === 'busy' || status === 'dnd') return 'focus';
+  if (status === 'away') return 'meeting';
+  return 'offline';
+};
+
+const parseSafeTime = (val?: string | number | Date | null): number => {
+  if (val === null || val === undefined || val === '') return 0;
+  const ms = val instanceof Date ? val.getTime() : new Date(val).getTime();
+  return Number.isFinite(ms) ? ms : 0;
+};
+
 const emit = defineEmits<{
-  (event: 'create-project'): void;
-  (event: 'open-project', projectId: number): void;
-  (event: 'project-options', projectId: number): void;
-  (event: 'open-chat', chatId: number): void;
+  'create-project': [];
+  'open-project': [projectId: number];
+  'project-options': [projectId: number];
+  'open-chat': [chatId: number];
 }>();
 
 const router = useRouter();
 const route = useRoute();
-
 const proStore = useProStore();
 const chatStore = useChatStore();
 
-const { projects, isLoading } = storeToRefs(proStore);
+const { projects, isLoading, error } = storeToRefs(proStore);
 
-// Conversații PRO unificate direct din useChatStore (pinned sus, restul în ordinea activității)
+const generatedId = useId();
+const projectsRegionId = `pro-sidebar-projects-${generatedId}`;
+const chatsRegionId = `pro-sidebar-chats-${generatedId}`;
+
+const isProjectsOpen = useLocalStorage('cliq-pro-projects-open', true);
+const isChatsOpen = useLocalStorage('cliq-pro-chats-open', true);
+
+const isExploreActive = computed(() => route.name === 'pro-home');
+const isChatsActive = computed(() => route.name === 'pro-chats');
+
 const sortedTeamChats = computed(() => {
   const list = [...chatStore.getChats('PRO')];
-  list.sort((a, b) => Number(Boolean(b.isPinned)) - Number(Boolean(a.isPinned)));
+  list.sort((a, b) => {
+    const pinnedDiff = Number(Boolean(b.isPinned)) - Number(Boolean(a.isPinned));
+    if (pinnedDiff !== 0) return pinnedDiff;
+    return (
+      parseSafeTime(b.lastMessageAt ?? b.timestamp) -
+      parseSafeTime(a.lastMessageAt ?? a.timestamp)
+    );
+  });
 
   return list.map((chat) => {
     const profile = chatStore.getProfileDetails(chat.id);
+    const rawKind = chat.lastMessageKind;
 
     return {
-      id: Number(chat.id),
+      id: chat.id,
       name: chat.name,
-      message: chat.message,
-      avatar: '',
+      message: chat.message ?? '',
+      avatar: chat.avatarUrl ?? null,
       unreadCount: chat.unread,
-      timestamp: chat.timestamp,
+      timestamp: chat.lastMessageAt ?? chat.timestamp ?? null,
       role: resolveProCardRole(profile?.role, chat.isGroup),
+      messageType: rawKind === 'file' ? ('file' as const) : ('text' as const),
       isPinned: Boolean(chat.isPinned),
-      presence: (chat.status === 'online' ? 'online' : 'offline') as 'online' | 'offline',
+      presence: resolveProPresence(chat.status),
     };
   });
 });
@@ -101,45 +134,65 @@ const conversationsButtonLabel = computed(() => {
 
 onMounted(() => {
   if (projects.value.length === 0) {
-    proStore.fetchProData();
+    void proStore.fetchProData();
   }
 });
 
-const isProjectsOpen = useLocalStorage('cliq-pro-projects-open', true);
-const isChatsOpen = useLocalStorage('cliq-pro-chats-open', true);
-
 const goToExplore = () => {
-  router.push('/pro');
+  if (isExploreActive.value) return;
+  void router.push({ name: 'pro-home' });
 };
 
 const goToChatList = () => {
-  router.push({ name: 'pro-chats' });
+  const rawId = Array.isArray(route.params.id) ? route.params.id[0] : route.params.id;
+  if (isChatsActive.value && !rawId) return;
+  void router.push({ name: 'pro-chats' });
 };
 
-const openChat = (chatId: number) => {
-  emit('open-chat', chatId);
+const openChat = (chatId: ChatEntityId) => {
+  const numericId = Number(chatId);
+  if (Number.isFinite(numericId)) {
+    emit('open-chat', numericId);
+  } else {
+    void router.push({ name: 'pro-chats', params: { id: String(chatId) } });
+  }
+};
+
+const handleCreateProjectClick = () => {
+  proStore.openCreateModal();
+  emit('create-project');
+};
+
+const handleOpenProject = (id: number) => {
+  proStore.openProjectModal(id);
+  emit('open-project', id);
+};
+
+const handleProjectOptions = (id: number) => {
+  proStore.openProjectModal(id);
+  emit('project-options', id);
 };
 </script>
 
 <template>
   <div class="flex-1 flex flex-col gap-4 min-h-0 pb-4">
-    <!-- Meniu Global PRO (Navigation Actions) -->
-    <div class="flex flex-col gap-2 px-2 shrink-0 mt-1">
+    <nav aria-label="PRO workspace links" class="flex flex-col gap-2 px-2 shrink-0 mt-1">
       <button
         type="button"
+        :aria-current="isExploreActive ? 'page' : undefined"
         @click="goToExplore"
-        class="w-full flex items-center gap-3 px-4 py-2.5 rounded-xl transition-colors cursor-pointer group outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+        class="w-full flex items-center gap-3 px-4 py-2.5 rounded-xl transition-colors cursor-pointer group outline-none focus-visible:ring-2 focus-visible:ring-indigo-400"
         :class="
-          route.path === '/pro'
+          isExploreActive
             ? 'bg-indigo-500/10 hover:bg-indigo-500/20 border border-indigo-500/20'
             : 'bg-slate-800/30 hover:bg-slate-800/80 border border-white/5'
         "
       >
         <Compass
           :size="18"
-          class="transition-transform shrink-0"
+          class="transition-transform motion-reduce:transition-none motion-reduce:transform-none shrink-0"
           :class="
-            route.path === '/pro'
+            isExploreActive
               ? 'text-indigo-400 group-hover:scale-110'
               : 'text-slate-400 group-hover:text-indigo-300 group-hover:scale-110'
           "
@@ -148,7 +201,7 @@ const openChat = (chatId: number) => {
         <span
           class="text-sm transition-colors truncate"
           :class="
-            route.path === '/pro'
+            isExploreActive
               ? 'font-bold text-white tracking-wide'
               : 'font-semibold text-slate-300 group-hover:text-white'
           "
@@ -159,20 +212,21 @@ const openChat = (chatId: number) => {
 
       <button
         type="button"
-        @click="goToChatList"
         :aria-label="conversationsButtonLabel"
-        class="w-full flex items-center gap-3 px-4 py-2.5 rounded-xl transition-colors cursor-pointer group outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+        :aria-current="isChatsActive ? 'page' : undefined"
+        @click="goToChatList"
+        class="w-full flex items-center gap-3 px-4 py-2.5 rounded-xl transition-colors cursor-pointer group outline-none focus-visible:ring-2 focus-visible:ring-indigo-400"
         :class="
-          route.path.startsWith('/pro/chat')
+          isChatsActive
             ? 'bg-indigo-500/10 hover:bg-indigo-500/20 border border-indigo-500/20'
             : 'bg-slate-800/30 hover:bg-slate-800/80 border border-white/5'
         "
       >
         <MessageSquare
           :size="18"
-          class="transition-all shrink-0"
+          class="transition-transform motion-reduce:transition-none motion-reduce:transform-none shrink-0"
           :class="
-            route.path.startsWith('/pro/chat')
+            isChatsActive
               ? 'text-indigo-400 group-hover:scale-110'
               : 'text-slate-400 group-hover:text-indigo-300'
           "
@@ -181,7 +235,7 @@ const openChat = (chatId: number) => {
         <span
           class="flex-1 text-left text-sm transition-colors truncate"
           :class="
-            route.path.startsWith('/pro/chat')
+            isChatsActive
               ? 'font-bold text-white tracking-wide'
               : 'font-semibold text-slate-300 group-hover:text-white'
           "
@@ -189,7 +243,7 @@ const openChat = (chatId: number) => {
           All Conversations
         </span>
 
-        <div
+        <span
           v-if="hasActiveProCall || unreadMessagesCount > 0"
           class="flex items-center gap-1.5 shrink-0"
         >
@@ -209,51 +263,86 @@ const openChat = (chatId: number) => {
               {{ formattedUnread }}
             </span>
           </transition>
-        </div>
+        </span>
+      </button>
+    </nav>
+
+    <div
+      v-if="error"
+      role="alert"
+      class="mx-2 px-3 py-2 rounded-xl bg-rose-500/10 border border-rose-500/25 flex items-center justify-between gap-2 text-[11px] text-rose-200 shrink-0"
+    >
+      <span class="flex items-center gap-1.5 min-w-0">
+        <AlertCircle :size="13" class="text-rose-400 shrink-0" aria-hidden="true" />
+        <span class="truncate">{{ error }}</span>
+      </span>
+      <button
+        type="button"
+        @click="void proStore.fetchProData()"
+        class="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 text-[10px] font-semibold text-rose-100 transition-colors cursor-pointer shrink-0 outline-none focus-visible:ring-2 focus-visible:ring-rose-400"
+      >
+        <RotateCcw :size="11" aria-hidden="true" />
+        <span>Retry</span>
       </button>
     </div>
 
-    <!-- MY PROJECTS (Collapsible) -->
-    <div
-      class="flex flex-col p-4 mx-2 rounded-[20px] bg-slate-800/30 backdrop-blur-md border border-white/[0.08] shadow-lg shrink-0 flex-none transition-all duration-300"
+    <section
+      aria-label="My Projects"
+      class="flex flex-col p-4 mx-2 rounded-[20px] bg-slate-800/30 backdrop-blur-md border border-white/[0.08] shadow-lg shrink-0 flex-none transition-[max-height] duration-300 motion-reduce:transition-none"
       :class="isProjectsOpen ? 'max-h-[45%]' : 'max-h-[60px]'"
     >
-      <div
-        class="flex justify-between items-center cursor-pointer group shrink-0"
-        @click="isProjectsOpen = !isProjectsOpen"
-      >
-        <div class="flex items-center gap-1.5">
+      <div class="flex justify-between items-center gap-2 shrink-0">
+        <button
+          type="button"
+          :aria-expanded="isProjectsOpen"
+          :aria-controls="projectsRegionId"
+          @click="isProjectsOpen = !isProjectsOpen"
+          class="flex items-center gap-1.5 min-w-0 flex-1 text-left cursor-pointer group rounded-md py-0.5 outline-none focus-visible:ring-2 focus-visible:ring-indigo-400"
+        >
           <ChevronDown
             v-if="isProjectsOpen"
             :size="16"
-            class="text-slate-400 group-hover:text-white transition-colors"
+            class="text-slate-400 group-hover:text-white transition-colors shrink-0"
+            aria-hidden="true"
           />
           <ChevronRight
             v-else
             :size="16"
-            class="text-slate-400 group-hover:text-white transition-colors"
+            class="text-slate-400 group-hover:text-white transition-colors shrink-0"
+            aria-hidden="true"
           />
-          <h3 class="text-xs font-semibold tracking-wide text-white uppercase select-none">
+          <span class="text-xs font-semibold tracking-wide text-white uppercase truncate">
             My Projects
-          </h3>
-        </div>
+          </span>
+        </button>
+
         <button
           type="button"
-          @click.stop="proStore.openCreateModal(); emit('create-project')"
           aria-label="Create new project"
-          class="flex items-center gap-1 text-[11px] font-bold text-indigo-400 hover:text-indigo-300 bg-indigo-500/10 hover:bg-indigo-500/20 px-2 py-1 rounded-md transition-colors focus-visible:ring-2 focus-visible:ring-indigo-500 outline-none cursor-pointer"
+          @click="handleCreateProjectClick"
+          class="flex items-center gap-1 text-[11px] font-bold text-indigo-400 hover:text-indigo-300 bg-indigo-500/10 hover:bg-indigo-500/20 px-2 py-1 rounded-md transition-colors focus-visible:ring-2 focus-visible:ring-indigo-400 outline-none cursor-pointer shrink-0"
         >
-          <Plus :size="14" /> New
+          <Plus :size="14" aria-hidden="true" />
+          <span>New</span>
         </button>
       </div>
 
-      <div v-show="isProjectsOpen" class="flex flex-col mt-4 overflow-hidden h-full">
-        <div v-if="isLoading" class="flex flex-col gap-2">
+      <div
+        v-show="isProjectsOpen"
+        :id="projectsRegionId"
+        class="flex flex-col mt-4 overflow-hidden h-full"
+      >
+        <div
+          v-if="isLoading"
+          aria-busy="true"
+          aria-label="Loading projects"
+          class="flex flex-col gap-2"
+        >
           <div v-for="i in 2" :key="i" class="flex items-center gap-3 p-2.5">
-            <div class="w-10 h-10 rounded-xl bg-slate-700/40 animate-pulse shrink-0"></div>
+            <div class="w-10 h-10 rounded-xl bg-slate-700/40 motion-safe:animate-pulse shrink-0" />
             <div class="flex-1 flex flex-col gap-2">
-              <div class="w-3/4 h-3.5 bg-slate-700/40 rounded animate-pulse"></div>
-              <div class="w-1/2 h-3 bg-slate-700/30 rounded animate-pulse"></div>
+              <div class="w-3/4 h-3.5 bg-slate-700/40 rounded motion-safe:animate-pulse" />
+              <div class="w-1/2 h-3 bg-slate-700/30 rounded motion-safe:animate-pulse" />
             </div>
           </div>
         </div>
@@ -271,60 +360,71 @@ const openChat = (chatId: number) => {
             :title="project.title"
             :category="project.category"
             :icon="project.icon"
-            :isNew="project.isNew"
+            :is-new="project.isNew"
             :progress="project.progress"
-            :dueSoon="project.dueSoon"
-            @click="(id) => { proStore.openProjectModal(id); emit('open-project', id); }"
-            @open-options="(id) => { proStore.openProjectModal(id); emit('project-options', id); }"
+            :due-soon="project.dueSoon"
+            @click="handleOpenProject"
+            @open-options="handleProjectOptions"
           />
         </transition-group>
 
         <div v-else class="flex flex-col items-center justify-center gap-2 py-5 h-full">
-          <Briefcase :size="24" class="text-slate-600/50" />
+          <Briefcase :size="24" class="text-slate-600/50" aria-hidden="true" />
           <p class="text-[11px] font-medium text-slate-500 text-center">
             No active projects.<br />Click "New" to begin.
           </p>
         </div>
       </div>
-    </div>
+    </section>
 
-    <!-- TEAM DISCUSSIONS (Sincronizat live cu useChatStore) -->
-    <div
-      class="flex flex-col p-4 mx-2 rounded-[20px] bg-slate-800/30 backdrop-blur-md border border-white/[0.08] shadow-lg flex-1 min-h-0 overflow-hidden transition-all duration-300"
+    <section
+      aria-label="Team Chats"
+      class="flex flex-col p-4 mx-2 rounded-[20px] bg-slate-800/30 backdrop-blur-md border border-white/[0.08] shadow-lg flex-1 min-h-0 overflow-hidden transition-[max-height] duration-300 motion-reduce:transition-none"
       :class="isChatsOpen ? '' : 'max-h-[60px] !flex-none'"
     >
-      <div
-        class="flex justify-between items-center cursor-pointer group shrink-0"
+      <button
+        type="button"
+        :aria-expanded="isChatsOpen"
+        :aria-controls="chatsRegionId"
         @click="isChatsOpen = !isChatsOpen"
+        class="w-full flex justify-between items-center gap-2 cursor-pointer group shrink-0 rounded-md py-0.5 outline-none focus-visible:ring-2 focus-visible:ring-indigo-400"
       >
-        <div class="flex items-center gap-1.5">
+        <span class="flex items-center gap-1.5 min-w-0">
           <ChevronDown
             v-if="isChatsOpen"
             :size="16"
-            class="text-slate-400 group-hover:text-white transition-colors"
+            class="text-slate-400 group-hover:text-white transition-colors shrink-0"
+            aria-hidden="true"
           />
           <ChevronRight
             v-else
             :size="16"
-            class="text-slate-400 group-hover:text-white transition-colors"
+            class="text-slate-400 group-hover:text-white transition-colors shrink-0"
+            aria-hidden="true"
           />
-          <h3 class="text-xs font-semibold tracking-wide text-white uppercase select-none">
+          <span class="text-xs font-semibold tracking-wide text-white uppercase truncate">
             Team Chats
-          </h3>
-        </div>
+          </span>
+        </span>
+
         <span
           v-if="isChatsOpen && activeChatsCount > 0"
-          class="text-xs text-indigo-400 font-semibold"
+          class="text-xs text-indigo-400 font-semibold tabular-nums shrink-0"
         >
           {{ activeChatsCount }} active
         </span>
         <span
           v-else-if="!isChatsOpen && unreadMessagesCount > 0"
-          class="w-2.5 h-2.5 bg-indigo-500 rounded-full shadow-[0_0_8px_rgba(99,102,241,0.6)]"
+          aria-hidden="true"
+          class="w-2.5 h-2.5 bg-indigo-500 rounded-full shadow-[0_0_8px_rgba(99,102,241,0.6)] shrink-0"
         />
-      </div>
+      </button>
 
-      <div v-show="isChatsOpen" class="flex flex-col mt-4 overflow-hidden h-full">
+      <div
+        v-show="isChatsOpen"
+        :id="chatsRegionId"
+        class="flex flex-col mt-4 overflow-hidden h-full"
+      >
         <transition-group
           v-if="sortedTeamChats.length > 0"
           name="list"
@@ -336,46 +436,40 @@ const openChat = (chatId: number) => {
             :key="chat.id"
             :id="chat.id"
             :name="chat.name"
-            :message="chat.message ?? ''"
+            :message="chat.message"
             :avatar="chat.avatar"
-            :unreadCount="chat.unreadCount"
+            :unread-count="chat.unreadCount"
             :timestamp="chat.timestamp"
             :role="chat.role"
-            :isPinned="chat.isPinned"
+            :message-type="chat.messageType"
+            :is-pinned="chat.isPinned"
             :presence="chat.presence"
-            @click="(id) => openChat(id)"
+            @click="openChat"
             @action="(id) => chatStore.toggleRead('PRO', id)"
           />
         </transition-group>
 
         <div v-else class="flex flex-col items-center justify-center gap-2 py-6 h-full">
-          <MessageSquareOff :size="24" class="text-slate-600/40" />
+          <MessageSquareOff :size="24" class="text-slate-600/40" aria-hidden="true" />
           <p class="text-[11px] font-medium text-slate-500 text-center">
             No active discussions.<br />Invite your team!
           </p>
         </div>
       </div>
-    </div>
+    </section>
   </div>
 </template>
 
 <style scoped>
-.scrollbar-hide::-webkit-scrollbar {
-  display: none;
-}
-.scrollbar-hide {
-  -ms-overflow-style: none;
-  scrollbar-width: none;
-}
 .list-move,
 .list-enter-active,
 .list-leave-active {
-  transition: all 0.4s cubic-bezier(0.25, 1, 0.5, 1);
+  transition: opacity 0.3s ease, transform 0.3s cubic-bezier(0.25, 1, 0.5, 1);
 }
 .list-enter-from,
 .list-leave-to {
   opacity: 0;
-  transform: translateX(-30px);
+  transform: translateX(-24px);
 }
 .list-leave-active {
   position: absolute;
@@ -390,5 +484,21 @@ const openChat = (chatId: number) => {
 .badge-pop-leave-to {
   opacity: 0;
   transform: scale(0.6);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .list-move,
+  .list-enter-active,
+  .list-leave-active,
+  .badge-pop-enter-active,
+  .badge-pop-leave-active {
+    transition: none;
+  }
+  .list-enter-from,
+  .list-leave-to,
+  .badge-pop-enter-from,
+  .badge-pop-leave-to {
+    transform: none;
+  }
 }
 </style>
