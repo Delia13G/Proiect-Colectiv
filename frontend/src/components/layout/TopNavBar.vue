@@ -21,6 +21,7 @@ import {
   Bell,
   Check,
   CheckCheck,
+  Sparkles,
 } from 'lucide-vue-next';
 import api from '../../services/api';
 import { useChatStore } from '../../stores/useChatStore';
@@ -34,6 +35,7 @@ export interface TopNavBarProps {
   userEmail?: string;
   userAvatarUrl?: string | null;
   extraNotifications?: Partial<Record<ChatLens, number>>;
+  hasUnansweredDailyQuestion?: boolean;
 }
 
 const props = withDefaults(defineProps<TopNavBarProps>(), {
@@ -41,12 +43,14 @@ const props = withDefaults(defineProps<TopNavBarProps>(), {
   userEmail: undefined,
   userAvatarUrl: undefined,
   extraNotifications: () => ({}),
+  hasUnansweredDailyQuestion: false,
 });
 
 const emit = defineEmits<{
   'open-profile': [];
   'open-settings': [];
   logout: [];
+  'open-daily-question': [];
 }>();
 
 const router = useRouter();
@@ -328,6 +332,7 @@ const closeDropdown = (restoreFocus = false) => {
 };
 
 const toggleDropdown = () => {
+  isNotificationsOpen.value = false;
   if (isDropdownOpen.value) {
     closeDropdown(false);
     return;
@@ -339,6 +344,16 @@ const handleOutsidePointerDown = (event: PointerEvent) => {
   const target = event.target as Node | null;
   if (target && profileContainerRef.value?.contains(target)) return;
   closeDropdown(false);
+};
+
+const handleNotificationsOutsideClick = (event: MouseEvent) => {
+  if (
+    isNotificationsOpen.value &&
+    notifContainerRef.value &&
+    !notifContainerRef.value.contains(event.target as Node)
+  ) {
+    isNotificationsOpen.value = false;
+  }
 };
 
 const handleDropdownKeyDown = (event: KeyboardEvent) => {
@@ -408,6 +423,12 @@ const triggerMenuAction = (action: 'open-profile' | 'open-settings' | 'logout') 
   if (action === 'open-profile') emit('open-profile');
   else if (action === 'open-settings') emit('open-settings');
   else emit('logout');
+};
+
+const handleOpenDailyQuestion = () => {
+  closeDropdown(false);
+  isNotificationsOpen.value = false;
+  emit('open-daily-question');
 };
 
 const desktopNavRef = ref<HTMLElement | null>(null);
@@ -567,6 +588,7 @@ watch(
   () => route.fullPath,
   () => {
     closeDropdown(false);
+    isNotificationsOpen.value = false;
     showMobileNav.value = true;
     lastScrollY = 0;
   }
@@ -593,11 +615,7 @@ onMounted(() => {
     window.addEventListener('focus', fetchBackendNotifications);
   }
   if (typeof document !== 'undefined') {
-    document.addEventListener('click', (e: MouseEvent) => {
-      if (isNotificationsOpen.value && notifContainerRef.value && !notifContainerRef.value.contains(e.target as Node)) {
-        isNotificationsOpen.value = false;
-      }
-    });
+    document.addEventListener('click', handleNotificationsOutsideClick);
   }
 
   if (typeof document !== 'undefined' && 'fonts' in document) {
@@ -620,6 +638,9 @@ onUnmounted(() => {
   }
   if (typeof window !== 'undefined') {
     window.removeEventListener('focus', fetchBackendNotifications);
+  }
+  if (typeof document !== 'undefined') {
+    document.removeEventListener('click', handleNotificationsOutsideClick);
   }
 
   if (typeof window !== 'undefined') {
@@ -723,7 +744,33 @@ onUnmounted(() => {
       </button>
     </nav>
 
-    <div class="flex items-center gap-3">
+    <div class="flex items-center gap-2.5 md:gap-3">
+      <button
+        type="button"
+        @click="handleOpenDailyQuestion"
+        title="Daily Question"
+        :aria-label="
+          props.hasUnansweredDailyQuestion
+            ? 'Open Daily Question · New'
+            : 'Open Daily Question'
+        "
+        class="md:hidden relative w-10 h-10 rounded-full border flex items-center justify-center transition-colors motion-reduce:transition-none cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-offset-slate-950"
+        :class="[
+          activeTheme.focusVisibleRing,
+          props.hasUnansweredDailyQuestion
+            ? activeTheme.soft
+            : 'bg-slate-900/80 border-white/10 text-slate-300 hover:text-white hover:border-white/25',
+        ]"
+      >
+        <Sparkles :size="18" aria-hidden="true" />
+        <span
+          v-if="props.hasUnansweredDailyQuestion"
+          aria-hidden="true"
+          class="absolute -top-0.5 -right-0.5 w-2.5 h-2.5 rounded-full border-2 border-slate-950 pointer-events-none"
+          :class="activeTheme.badge"
+        />
+      </button>
+
       <div ref="notifContainerRef" class="relative">
         <button
           type="button"
@@ -783,96 +830,96 @@ onUnmounted(() => {
       </div>
 
       <div ref="profileContainerRef" class="flex items-center gap-3 relative">
-      <button
-        ref="profileTriggerRef"
-        type="button"
-        @click="toggleDropdown"
-        aria-label="Account menu"
-        aria-haspopup="menu"
-        :aria-expanded="isDropdownOpen"
-        :aria-controls="dropdownMenuId"
-        class="w-10 h-10 rounded-full border-2 border-slate-700 hover:border-slate-400 transition-colors motion-reduce:transition-none overflow-hidden outline-none focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-offset-slate-950 shadow-lg cursor-pointer flex items-center justify-center text-xs font-bold"
-        :class="[
-          activeTheme.focusVisibleRing,
-          hasValidAvatar
-            ? 'bg-slate-800'
-            : `${avatarTone.surface} ${avatarTone.border}`,
-        ]"
-      >
-        <img
-          v-if="hasValidAvatar && safeAvatarUrl"
-          ref="avatarImgRef"
-          :key="safeAvatarUrl"
-          :src="safeAvatarUrl"
-          width="40"
-          height="40"
-          loading="eager"
-          decoding="async"
-          referrerpolicy="no-referrer"
-          draggable="false"
-          alt=""
-          @error="avatarFailed = true"
-          class="w-full h-full object-cover"
-        />
-        <span v-else aria-hidden="true">{{ avatarInitials }}</span>
-      </button>
-
-      <transition
-        enter-active-class="transition ease-out duration-150 motion-reduce:transition-none"
-        enter-from-class="opacity-0 translate-y-1.5 scale-95"
-        enter-to-class="opacity-100 translate-y-0 scale-100"
-        leave-active-class="transition ease-in duration-100 motion-reduce:transition-none"
-        leave-from-class="opacity-100 translate-y-0 scale-100"
-        leave-to-class="opacity-0 translate-y-1.5 scale-95"
-      >
-        <div
-          v-if="isDropdownOpen"
-          :id="dropdownMenuId"
-          ref="dropdownMenuRef"
-          role="menu"
-          aria-label="Account options"
-          class="absolute right-0 top-12 md:top-14 w-52 bg-slate-900/95 backdrop-blur-md border border-slate-800 rounded-xl shadow-2xl overflow-hidden py-1 z-50"
+        <button
+          ref="profileTriggerRef"
+          type="button"
+          @click="toggleDropdown"
+          aria-label="Account menu"
+          aria-haspopup="menu"
+          :aria-expanded="isDropdownOpen"
+          :aria-controls="dropdownMenuId"
+          class="w-10 h-10 rounded-full border-2 border-slate-700 hover:border-slate-400 transition-colors motion-reduce:transition-none overflow-hidden outline-none focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-offset-slate-950 shadow-lg cursor-pointer flex items-center justify-center text-xs font-bold"
+          :class="[
+            activeTheme.focusVisibleRing,
+            hasValidAvatar
+              ? 'bg-slate-800'
+              : `${avatarTone.surface} ${avatarTone.border}`,
+          ]"
         >
-          <div class="px-4 py-2.5 border-b border-slate-800 mb-1">
-            <p class="text-sm font-semibold text-white truncate">{{ displayName }}</p>
-            <p v-if="displaySecondaryText" class="text-xs text-slate-400 truncate">
-              {{ displaySecondaryText }}
-            </p>
+          <img
+            v-if="hasValidAvatar && safeAvatarUrl"
+            ref="avatarImgRef"
+            :key="safeAvatarUrl"
+            :src="safeAvatarUrl"
+            width="40"
+            height="40"
+            loading="eager"
+            decoding="async"
+            referrerpolicy="no-referrer"
+            draggable="false"
+            alt=""
+            @error="avatarFailed = true"
+            class="w-full h-full object-cover"
+          />
+          <span v-else aria-hidden="true">{{ avatarInitials }}</span>
+        </button>
+
+        <transition
+          enter-active-class="transition ease-out duration-150 motion-reduce:transition-none"
+          enter-from-class="opacity-0 translate-y-1.5 scale-95"
+          enter-to-class="opacity-100 translate-y-0 scale-100"
+          leave-active-class="transition ease-in duration-100 motion-reduce:transition-none"
+          leave-from-class="opacity-100 translate-y-0 scale-100"
+          leave-to-class="opacity-0 translate-y-1.5 scale-95"
+        >
+          <div
+            v-if="isDropdownOpen"
+            :id="dropdownMenuId"
+            ref="dropdownMenuRef"
+            role="menu"
+            aria-label="Account options"
+            class="absolute right-0 top-12 md:top-14 w-52 bg-slate-900/95 backdrop-blur-md border border-slate-800 rounded-xl shadow-2xl overflow-hidden py-1 z-50"
+          >
+            <div class="px-4 py-2.5 border-b border-slate-800 mb-1">
+              <p class="text-sm font-semibold text-white truncate">{{ displayName }}</p>
+              <p v-if="displaySecondaryText" class="text-xs text-slate-400 truncate">
+                {{ displaySecondaryText }}
+              </p>
+            </div>
+
+            <button
+              type="button"
+              role="menuitem"
+              @click="triggerMenuAction('open-profile')"
+              class="w-full text-left px-4 py-2 text-sm text-slate-300 hover:bg-white/5 hover:text-white focus-visible:bg-white/10 focus-visible:text-white flex items-center gap-2.5 transition-colors cursor-pointer outline-none"
+            >
+              <User :size="15" class="text-slate-400" aria-hidden="true" />
+              <span>My Profile</span>
+            </button>
+
+            <button
+              type="button"
+              role="menuitem"
+              @click="triggerMenuAction('open-settings')"
+              class="w-full text-left px-4 py-2 text-sm text-slate-300 hover:bg-white/5 hover:text-white focus-visible:bg-white/10 focus-visible:text-white flex items-center gap-2.5 transition-colors cursor-pointer outline-none"
+            >
+              <Settings :size="15" class="text-slate-400" aria-hidden="true" />
+              <span>Account Settings</span>
+            </button>
+
+            <div class="border-t border-slate-800 my-1" role="separator" />
+
+            <button
+              type="button"
+              role="menuitem"
+              @click="triggerMenuAction('logout')"
+              class="w-full text-left px-4 py-2 text-sm text-rose-400 hover:bg-rose-500/10 focus-visible:bg-rose-500/15 flex items-center gap-2.5 transition-colors cursor-pointer outline-none"
+            >
+              <LogOut :size="15" aria-hidden="true" />
+              <span>Log Out</span>
+            </button>
           </div>
-
-          <button
-            type="button"
-            role="menuitem"
-            @click="triggerMenuAction('open-profile')"
-            class="w-full text-left px-4 py-2 text-sm text-slate-300 hover:bg-white/5 hover:text-white focus-visible:bg-white/10 focus-visible:text-white flex items-center gap-2.5 transition-colors cursor-pointer outline-none"
-          >
-            <User :size="15" class="text-slate-400" aria-hidden="true" />
-            <span>My Profile</span>
-          </button>
-
-          <button
-            type="button"
-            role="menuitem"
-            @click="triggerMenuAction('open-settings')"
-            class="w-full text-left px-4 py-2 text-sm text-slate-300 hover:bg-white/5 hover:text-white focus-visible:bg-white/10 focus-visible:text-white flex items-center gap-2.5 transition-colors cursor-pointer outline-none"
-          >
-            <Settings :size="15" class="text-slate-400" aria-hidden="true" />
-            <span>Account Settings</span>
-          </button>
-
-          <div class="border-t border-slate-800 my-1" role="separator" />
-
-          <button
-            type="button"
-            role="menuitem"
-            @click="triggerMenuAction('logout')"
-            class="w-full text-left px-4 py-2 text-sm text-rose-400 hover:bg-rose-500/10 focus-visible:bg-rose-500/15 flex items-center gap-2.5 transition-colors cursor-pointer outline-none"
-          >
-            <LogOut :size="15" aria-hidden="true" />
-            <span>Log Out</span>
-          </button>
-        </div>
-      </transition>
+        </transition>
       </div>
     </div>
 
