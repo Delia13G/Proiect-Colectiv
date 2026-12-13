@@ -1,7 +1,6 @@
 <script setup lang="ts">
-import { computed, watch, onUnmounted } from 'vue';
+import { computed, watch, onMounted, onUnmounted } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
-import { Sparkles } from 'lucide-vue-next';
 import TopNavBar from './components/layout/TopNavBar.vue';
 import NavigationSidebar from './components/layout/NavigationSidebar.vue';
 import DailyQuestionModal from './components/daily/DailyQuestionModal.vue';
@@ -10,7 +9,7 @@ import { resetApiAuth } from './services/api';
 import { useChatStore } from './stores/useChatStore';
 import { useDailyQuestionStore } from './stores/useDailyQuestionStore';
 import { useProfileStore } from './stores/useProfileStore';
-import { getChatRouteNameForLens, getLensTheme, normalizeLens } from './utils/lensTheme';
+import { getChatRouteNameForLens, normalizeLens } from './utils/lensTheme';
 import type { ChatLens } from './types/chat';
 
 const route = useRoute();
@@ -47,10 +46,16 @@ const activeLens = computed<ChatLens>(() => {
   return 'PRO';
 });
 
-const activeLensTheme = computed(() => getLensTheme(activeLens.value));
+const isActiveLensPaused = computed(
+  () => profileStore.profile.lenses[activeLens.value]?.isActive === false
+);
+
+const hasUnansweredDailyQuestion = computed(() =>
+  dailyQuestionStore.hasUnansweredForLens(activeLens.value)
+);
 
 const isDailyQuestionAutoOpenRoute = computed(() => {
-  if (hideLayout.value) return false;
+  if (hideLayout.value || isActiveLensPaused.value) return false;
   if (route.name === 'pro-home' || route.name === 'Social') return true;
   if (route.name === 'dating' && route.query.view !== 'likes') return true;
   return false;
@@ -88,7 +93,27 @@ watch(
   { immediate: true }
 );
 
+const handleVisibilityChange = () => {
+  if (typeof document === 'undefined' || document.visibilityState !== 'visible') return;
+  if (hideLayout.value) return;
+
+  if (isDailyQuestionAutoOpenRoute.value) {
+    void dailyQuestionStore.maybeAutoOpen(activeLens.value);
+  } else {
+    void dailyQuestionStore.ensureQuestionLoaded(activeLens.value);
+  }
+};
+
+onMounted(() => {
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+  }
+});
+
 onUnmounted(() => {
+  if (typeof document !== 'undefined') {
+    document.removeEventListener('visibilitychange', handleVisibilityChange);
+  }
   if (dailyAutoOpenTimer) {
     clearTimeout(dailyAutoOpenTimer);
     dailyAutoOpenTimer = null;
@@ -183,9 +208,11 @@ const handleOpenDailyQuestion = () => {
       :user-name="profileStore.profile.core.fullName"
       :user-email="profileStore.profile.core.email"
       :user-avatar-url="effectiveTopNavAvatar"
+      :has-unanswered-daily-question="hasUnansweredDailyQuestion"
       @open-profile="handleOpenProfile"
       @open-settings="handleOpenSettings"
       @logout="handleLogout"
+      @open-daily-question="handleOpenDailyQuestion"
     />
 
     <div class="flex-1 flex min-h-0 w-full overflow-hidden">
@@ -215,24 +242,6 @@ const handleOpenDailyQuestion = () => {
         </router-view>
       </main>
     </div>
-
-    <button
-      v-if="!hideLayout && !isCompactLayout"
-      type="button"
-      @click="handleOpenDailyQuestion"
-      aria-label="Open Daily Question"
-      class="md:hidden fixed bottom-20 right-4 z-40 inline-flex items-center gap-2 rounded-full border px-3.5 py-2.5 text-xs font-semibold shadow-xl backdrop-blur-md transition-colors cursor-pointer outline-none focus-visible:ring-2"
-      :class="[activeLensTheme.soft, activeLensTheme.focusVisibleRing]"
-    >
-      <Sparkles :size="15" aria-hidden="true" />
-      <span>Daily Q</span>
-      <span
-        v-if="dailyQuestionStore.hasUnansweredForLens(activeLens)"
-        aria-hidden="true"
-        class="h-2 w-2 rounded-full"
-        :class="activeLensTheme.badge"
-      />
-    </button>
 
     <DailyQuestionModal v-if="!hideLayout" />
   </div>

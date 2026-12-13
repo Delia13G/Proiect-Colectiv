@@ -58,9 +58,11 @@ const isCollapsed = computed(() => isCompactRoute.value && !isManuallyExpanded.v
 
 const railTheme = computed(() => getLensTheme(props.activeLens));
 
-const hasUnansweredDailyQuestion = computed(() =>
-  dailyQuestionStore.hasUnansweredForLens(props.activeLens)
+const dailyQuestionStatus = computed(() =>
+  dailyQuestionStore.getStatusForLens(props.activeLens)
 );
+
+const hasUnansweredDailyQuestion = computed(() => dailyQuestionStatus.value === 'new');
 
 const miniProfileName = computed(
   () => profileStore.profile.core.fullName.trim() || chatStore.currentUserName
@@ -298,14 +300,15 @@ onUnmounted(() => {
           <span class="text-xs font-semibold truncate">Daily Question</span>
         </span>
         <span
+          v-if="dailyQuestionStatus === 'new' || dailyQuestionStatus === 'done'"
           class="shrink-0 text-[10px] font-bold px-2 py-0.5 rounded-full"
           :class="
-            hasUnansweredDailyQuestion
+            dailyQuestionStatus === 'new'
               ? `${railTheme.bg} text-white`
               : 'bg-white/10 text-slate-400'
           "
         >
-          {{ hasUnansweredDailyQuestion ? 'New' : 'Done' }}
+          {{ dailyQuestionStatus === 'new' ? 'New' : 'Done' }}
         </span>
       </button>
 
