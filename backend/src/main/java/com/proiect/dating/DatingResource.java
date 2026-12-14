@@ -4,17 +4,19 @@ import com.proiect.common.CurrentUserService;
 import io.quarkus.security.Authenticated;
 import jakarta.inject.Inject;
 import jakarta.ws.rs.Consumes;
+import jakarta.ws.rs.DELETE;
 import jakarta.ws.rs.GET;
 import jakarta.ws.rs.POST;
 import jakarta.ws.rs.PUT;
 import jakarta.ws.rs.Path;
+import jakarta.ws.rs.PathParam;
 import jakarta.ws.rs.Produces;
 import jakarta.ws.rs.QueryParam;
 import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response;
+import java.util.List;
 import org.eclipse.microprofile.openapi.annotations.security.SecurityRequirement;
 import org.eclipse.microprofile.openapi.annotations.tags.Tag;
-import java.util.List;
 
 @Path("/api/dating")
 @Tag(name = "Dating")
@@ -80,6 +82,15 @@ public class DatingResource {
         Long currentUserId = currentUserService.requireCurrentUserId();
         List<DatingService.DatingMatchDto> matches = datingService.getMatches(currentUserId);
         return Response.ok(matches).build();
+    }
+
+    @DELETE
+    @Path("/matches/{matchId}")
+    @Consumes(MediaType.WILDCARD)
+    public Response unmatch(@PathParam("matchId") Long matchId) {
+        Long currentUserId = currentUserService.requireCurrentUserId();
+        datingService.unmatch(currentUserId, matchId);
+        return Response.noContent().build();
     }
 
     @GET

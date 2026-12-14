@@ -12,6 +12,7 @@ public record ProfileDto(
     String displayName,
     Integer age,
     String avatarUrl,
+    String avatarOverrideUrl,
     String university,
     String city,
     boolean isVerifiedStudent,
@@ -23,11 +24,15 @@ public record ProfileDto(
     String occupation,
     String vibe,
     String domain,
+    String availability,
     boolean availableForInternship,
+    String lookingFor,
+    boolean showUniversity,
     boolean isPaused,
     String sessionState,
     String promptQuestion,
     String promptAnswer,
+    List<ProfilePromptDto> prompts,
     List<String> skills,
     List<String> interests,
     List<String> faculties,
@@ -36,15 +41,29 @@ public record ProfileDto(
     Instant updatedAt
 ) {
     public static ProfileDto from(Profile profile, List<ProfilePhoto> photos) {
+        return from(profile, photos, List.of(), false);
+    }
+
+    public static ProfileDto from(
+        Profile profile,
+        List<ProfilePhoto> photos,
+        List<ProfilePrompt> prompts,
+        boolean hideUniversity
+    ) {
         User user = profile.user;
+        String effectiveAvatarUrl = profile.avatarOverrideUrl != null && !profile.avatarOverrideUrl.isBlank()
+            ? profile.avatarOverrideUrl
+            : user.avatarUrl;
+
         return new ProfileDto(
             profile.id,
             user.id,
             user.username,
             user.displayName(),
             user.computeAge(),
-            user.avatarUrl,
-            user.university,
+            effectiveAvatarUrl,
+            profile.avatarOverrideUrl,
+            hideUniversity ? null : user.university,
             user.city,
             user.isVerifiedStudent(),
             user.presenceStatus,
@@ -55,11 +74,15 @@ public record ProfileDto(
             profile.occupation,
             profile.vibe,
             profile.domain,
+            profile.availability,
             profile.availableForInternship,
+            profile.lookingFor,
+            profile.showUniversity,
             profile.isPaused,
             profile.sessionState,
             profile.promptQuestion,
             profile.promptAnswer,
+            prompts != null ? prompts.stream().map(ProfilePromptDto::from).toList() : List.of(),
             profile.skills != null ? List.copyOf(profile.skills) : List.of(),
             profile.interests != null ? List.copyOf(profile.interests) : List.of(),
             profile.faculties != null ? List.copyOf(profile.faculties) : List.of(),

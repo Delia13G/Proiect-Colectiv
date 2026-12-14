@@ -1,8 +1,13 @@
 package com.proiect.profile;
 
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.Period;
+
 import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.proiect.common.LensType;
 import com.proiect.common.PresenceStatus;
+
 import io.quarkus.hibernate.orm.panache.PanacheEntityBase;
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
@@ -16,9 +21,6 @@ import jakarta.persistence.PreUpdate;
 import jakarta.persistence.Table;
 import jakarta.validation.constraints.Email;
 import jakarta.validation.constraints.NotBlank;
-import java.time.Instant;
-import java.time.LocalDate;
-import java.time.Period;
 
 @Entity
 @Table(name = "users")
@@ -42,6 +44,9 @@ public class User extends PanacheEntityBase {
     @NotBlank(message = "Email is required")
     @Column(unique = true, nullable = false, length = 255)
     public String email;
+
+    @Column(name = "email_verified", nullable = false)
+    public boolean emailVerified = false;
 
     @Column(name = "student_email", unique = true, length = 255)
     public String studentEmail;
