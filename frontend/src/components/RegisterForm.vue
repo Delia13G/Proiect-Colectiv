@@ -1,26 +1,28 @@
 <script setup lang="ts">
-import { ref, computed } from 'vue'
-import { useRouter } from 'vue-router'
-import { Eye, EyeOff, Loader2, AlertTriangle, Check, Circle } from 'lucide-vue-next'
-import axios from 'axios'
+import { ref, computed } from 'vue';
+import { useRouter } from 'vue-router';
+import { Eye, EyeOff, Loader2, AlertTriangle, Check, Circle } from 'lucide-vue-next';
+import { getApiErrorMessage } from '../services/api';
+import { useAuthStore } from '../stores/useAuthStore';
 
-const firstName = ref('')
-const lastName = ref('')
-const personalEmail = ref('')
-const studentEmail = ref('')
-const phone = ref('')
-const password = ref('')
-const confirmPassword = ref('')
+const firstName = ref('');
+const lastName = ref('');
+const personalEmail = ref('');
+const studentEmail = ref('');
+const phone = ref('');
+const password = ref('');
+const confirmPassword = ref('');
 
-const showPassword = ref(false)
-const showConfirmPassword = ref(false)
-const acceptTerms = ref(false)
-const capsLockOn = ref(false)
-const isLoading = ref(false)
-const serverError = ref('')
-const router = useRouter()
+const showPassword = ref(false);
+const showConfirmPassword = ref(false);
+const acceptTerms = ref(false);
+const capsLockOn = ref(false);
+const isLoading = ref(false);
+const serverError = ref('');
 
-// Urmărim dacă utilizatorul a interacționat cu câmpul
+const router = useRouter();
+const authStore = useAuthStore();
+
 const touched = ref({
   firstName: false,
   lastName: false,
@@ -29,49 +31,51 @@ const touched = ref({
   phone: false,
   password: false,
   confirmPassword: false,
-  terms: false
-})
+  terms: false,
+});
 
 const checkCapsLock = (event: KeyboardEvent) => {
-  capsLockOn.value = event.getModifierState('CapsLock')
-}
+  capsLockOn.value =
+    typeof event.getModifierState === 'function'
+      ? event.getModifierState('CapsLock')
+      : false;
+};
 
 const isValidEmail = (emailStr: string) => {
-  const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
-  return emailRegex.test(emailStr.trim())
-}
+  const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+  return emailRegex.test(emailStr.trim());
+};
 
 const isAcademicEmail = (emailStr: string) => {
-  const domainParts = emailStr.split('@')
-  if (domainParts.length !== 2) return false
-  
-  const domain = domainParts[1].toLowerCase()
-  return domain.includes('.edu') || 
-         domain.includes('.ac.') || 
-         domain.includes('stud') || 
-         domain.includes('univ') || 
-         domain.endsWith('ubbcluj.ro')
-}
+  const domainParts = emailStr.split('@');
+  if (domainParts.length !== 2) return false;
 
-// 1. SMART PASSWORD INDICATORS
+  const domain = domainParts[1].toLowerCase();
+  return (
+    domain.includes('.edu') ||
+    domain.includes('.ac.') ||
+    domain.includes('stud') ||
+    domain.includes('univ') ||
+    domain.endsWith('ubbcluj.ro')
+  );
+};
+
 const passwordRules = computed(() => [
   { label: 'Min. 8 characters', met: password.value.length >= 8 },
   { label: 'One uppercase letter', met: /[A-Z]/.test(password.value) },
   { label: 'One number', met: /[0-9]/.test(password.value) },
-  { label: 'One special character', met: /[^A-Za-z0-9]/.test(password.value) }
-])
+  { label: 'One special character', met: /[^A-Za-z0-9]/.test(password.value) },
+]);
 
-const passwordStrength = computed(() => passwordRules.value.filter(rule => rule.met).length)
+const passwordStrength = computed(() => passwordRules.value.filter((rule) => rule.met).length);
 
 const strengthColor = computed(() => {
-  if (passwordStrength.value <= 1) return 'bg-rose-500'
-  if (passwordStrength.value === 2) return 'bg-amber-500'
-  if (passwordStrength.value === 3) return 'bg-blue-400'
-  return 'bg-emerald-500'
-})
+  if (passwordStrength.value <= 1) return 'bg-rose-500';
+  if (passwordStrength.value === 2) return 'bg-amber-500';
+  if (passwordStrength.value === 3) return 'bg-blue-400';
+  return 'bg-emerald-500';
+});
 
-// 2. INLINE VALIDATION REZOLVAT (Folosind Computed în loc de Watch)
-// Acum erorile se calculează constant și instantaneu, chiar și când câmpurile sunt goale
 const errors = computed(() => {
   const errs = {
     firstName: '',
@@ -80,88 +84,70 @@ const errors = computed(() => {
     studentEmail: '',
     password: '',
     confirmPassword: '',
-    terms: ''
-  }
+    terms: '',
+  };
 
-  if (!firstName.value.trim()) errs.firstName = 'First name is required'
-  
-  if (!lastName.value.trim()) errs.lastName = 'Last name is required'
-  
+  if (!firstName.value.trim()) errs.firstName = 'First name is required';
+  if (!lastName.value.trim()) errs.lastName = 'Last name is required';
+
   if (!personalEmail.value) {
-    errs.personalEmail = 'Personal email is required'
+    errs.personalEmail = 'Personal email is required';
   } else if (!isValidEmail(personalEmail.value)) {
-    errs.personalEmail = 'Please enter a valid email address'
+    errs.personalEmail = 'Please enter a valid email address';
   }
 
   if (studentEmail.value && !isAcademicEmail(studentEmail.value)) {
-  errs.studentEmail = 'Must be a valid university email (.edu, stud.*, etc.)'
-}
+    errs.studentEmail = 'Must be a valid university email (.edu, stud.*, etc.)';
+  }
 
   if (!password.value || passwordStrength.value < 4) {
-    errs.password = 'Password does not meet all requirements'
+    errs.password = 'Password does not meet all requirements';
   }
 
   if (!confirmPassword.value || confirmPassword.value !== password.value) {
-    errs.confirmPassword = 'Passwords do not match'
+    errs.confirmPassword = 'Passwords do not match';
   }
 
   if (!acceptTerms.value) {
-    errs.terms = 'You must accept the terms'
+    errs.terms = 'You must accept the terms';
   }
 
-  return errs
-})
-
+  return errs;
+});
 
 const handleRegister = async () => {
-  Object.keys(touched.value).forEach(key => {
-    touched.value[key as keyof typeof touched.value] = true
-  })
+  Object.keys(touched.value).forEach((key) => {
+    touched.value[key as keyof typeof touched.value] = true;
+  });
 
-  const hasErrors = Object.values(errors.value).some(error => error !== '')
+  const hasErrors = Object.values(errors.value).some((error) => error !== '');
+  if (hasErrors || isLoading.value) return;
 
-  if (hasErrors || isLoading.value) return
-
-  isLoading.value = true
-  serverError.value = ''
+  isLoading.value = true;
+  serverError.value = '';
 
   try {
-    const generatedUsername = `${firstName.value.trim()}.${lastName.value.trim()}`
-      .toLowerCase()
-      .replace(/\s+/g, '')
+    await authStore.register({
+      username: null,
+      firstName: firstName.value,
+      lastName: lastName.value,
+      email: personalEmail.value,
+      studentEmail: studentEmail.value || null,
+      phone: phone.value || null,
+      password: password.value,
+    });
 
-    // Apelăm endpoint-ul de Quarkus prin proxy-ul Vite (/api) pentru a evita problemele de CORS
-    await axios.post('/api/auth/register', {
-      username: generatedUsername,
-      firstName: firstName.value.trim(),
-      lastName: lastName.value.trim(),
-      email: personalEmail.value.trim(),
-      studentEmail: studentEmail.value.trim() || null, // Trimitem null dacă e gol
-      phone: phone.value.trim() || null, // Trimitem null dacă e gol
-      password: password.value
-    })
-
-    router.push('/login')
-
-  } catch (error: any) {
-    console.error('Eroare la înregistrare:', error)
-
-    if (axios.isAxiosError(error) && error.response) {
-      if (error.response.status === 409) {
-        // Status 409 Conflict = Email-ul sau username-ul există deja în baza de date
-        serverError.value = error.response.data?.message || 'This email is already registered.'
-      } else {
-        // Alte erori (ex: 400 Bad Request, 500 Server Error)
-        serverError.value = error.response.data?.message || 'Something went wrong. Please try again later.'
-      }
-    } else {
-      serverError.value = 'Network error. Please check your connection.'
-    }
+    await router.push('/login');
+  } catch (error) {
+    console.error('Eroare la înregistrare:', error);
+    serverError.value = getApiErrorMessage(
+      error,
+      'Something went wrong. Please try again later.'
+    );
   } finally {
-    isLoading.value = false
+    isLoading.value = false;
   }
-}
-
+};
 </script>
 
 <template>

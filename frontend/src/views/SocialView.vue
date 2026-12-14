@@ -1,6 +1,14 @@
 <script setup lang="ts">
+import { onMounted } from 'vue';
 import SocialGrid from '../components/social/SocialGrid.vue';
 import SocialFilterSidebar from '../components/social/SocialFilterSidebar.vue';
+import { useSocialExploreStore } from '../stores/useSocialExploreStore';
+
+const socialExploreStore = useSocialExploreStore();
+
+onMounted(() => {
+  void socialExploreStore.fetchProfiles();
+});
 </script>
 
 <template>

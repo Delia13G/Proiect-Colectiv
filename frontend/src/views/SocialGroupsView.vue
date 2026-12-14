@@ -118,14 +118,20 @@ const resetFilters = () => {
   selectedCategory.value = 'All';
 };
 
-const handleOpenGroupChat = (squad: Squad) => {
-  const targetChatId = chatStore.openOrCreateFromSocialChat({
-    id: 5000 + squad.id,
+const handleOpenGroupChat = async (squad: Squad) => {
+  if (squad.chatRoomId) {
+    void router.push({ name: 'social-chats', params: { id: String(squad.chatRoomId) } });
+    return;
+  }
+  const targetChatId = await chatStore.openOrCreateFromSocialChat({
+    id: squad.id,
     name: squad.name,
     avatar: squad.image,
     isGroup: true,
   });
-  void router.push({ name: 'social-chats', params: { id: String(targetChatId) } });
+  if (targetChatId !== null) {
+    void router.push({ name: 'social-chats', params: { id: String(targetChatId) } });
+  }
 };
 
 const handleModalKeyDown = (event: KeyboardEvent) => {
@@ -216,7 +222,7 @@ const closeCreateModal = (restoreFocus = true) => {
   }
 };
 
-const handleCreateGroup = () => {
+const handleCreateGroup = async () => {
   const trimmedName = newGroupName.value.trim();
   if (!trimmedName) return;
 
@@ -225,19 +231,23 @@ const handleCreateGroup = () => {
     .map((t) => t.trim())
     .filter(Boolean);
 
-  socialStore.createSquad({
-    name: trimmedName,
-    description:
-      newGroupDescription.value.trim() || `Student community for ${trimmedName}.`,
-    category: newGroupCategory.value,
-    tags: parsedTags,
-  });
+  try {
+    await socialStore.createSquad({
+      name: trimmedName,
+      description:
+        newGroupDescription.value.trim() || `Student community for ${trimmedName}.`,
+      category: newGroupCategory.value,
+      tags: parsedTags,
+    });
 
-  newGroupName.value = '';
-  newGroupDescription.value = '';
-  newGroupTags.value = '';
-  newGroupCategory.value = 'Tech';
-  closeCreateModal(true);
+    newGroupName.value = '';
+    newGroupDescription.value = '';
+    newGroupTags.value = '';
+    newGroupCategory.value = 'Tech';
+    closeCreateModal(true);
+  } catch {
+    // Error surfaced via socialStore.error
+  }
 };
 
 onUnmounted(() => {

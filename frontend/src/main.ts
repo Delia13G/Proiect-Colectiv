@@ -5,11 +5,9 @@ import Aura from '@primevue/themes/aura';
 
 import './style.css';
 import App from './App.vue';
-import router, { sanitizeRedirectPath } from './router';
+import router, { configureRouterAuth, sanitizeRedirectPath } from './router';
 import { configureApiAuth } from './services/api';
-import { useChatStore } from './stores/useChatStore';
-import { useProfileStore } from './stores/useProfileStore';
-import { useChatDrafts } from './composables/useChatDrafts';
+import { useAuthStore } from './stores/useAuthStore';
 
 if (typeof document !== 'undefined') {
   document.documentElement.classList.add('dark');
@@ -28,7 +26,7 @@ app.use(PrimeVue, {
       cssLayer: {
         name: 'primevue',
         order: 'theme, base, primevue, components, utilities',
-        },
+      },
     },
   },
 });
@@ -39,20 +37,16 @@ app.config.errorHandler = (err, _instance, info) => {
   }
 };
 
+const authStore = useAuthStore(pinia);
 let isHandlingUnauthorized = false;
 
 configureApiAuth({
+  getAccessToken: () => authStore.token,
   onUnauthorized: () => {
     if (isHandlingUnauthorized) return;
     isHandlingUnauthorized = true;
 
-    const chatStore = useChatStore(pinia);
-    const profileStore = useProfileStore(pinia);
-    const { clearAllDrafts } = useChatDrafts();
-
-    chatStore.cleanupResources();
-    profileStore.clearAllBlobUrls();
-    clearAllDrafts();
+    authStore.clearLocalSession();
 
     const currentRoute = router.currentRoute.value;
     if (currentRoute.name === 'login') {
@@ -73,6 +67,11 @@ configureApiAuth({
         isHandlingUnauthorized = false;
       });
   },
+});
+
+configureRouterAuth({
+  isAuthenticated: async () => authStore.initializeSession(),
+  defaultAuthenticatedRoute: { name: 'Social' },
 });
 
 const bootstrap = async () => {

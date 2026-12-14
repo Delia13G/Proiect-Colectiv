@@ -215,15 +215,16 @@ const handleToggleLike = (answerId: string) => {
   void dailyStore.toggleCommunityAnswerLike(modalLens.value, answerId);
 };
 
-const handleStartChat = (answer: DailyQuestionCommunityAnswer) => {
+const handleStartChat = async (answer: DailyQuestionCommunityAnswer) => {
   const lens = modalLens.value;
   const safeAvatar = getSafeAuthorAvatar(answer);
 
-  const targetChatId = chatStore.openOrCreateDirectChat(lens, {
-    id: `daily-q-${answer.authorId}`,
+  const targetChatId = await chatStore.openOrCreateDirectChat(lens, {
+    id: answer.authorId,
     name: answer.authorName,
     avatarUrl: safeAvatar,
   });
+  if (targetChatId === null) return;
 
   dailyStore.closeModal(true);
 

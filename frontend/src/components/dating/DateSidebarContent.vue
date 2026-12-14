@@ -70,23 +70,24 @@ const navigateToDateChat = (targetChatId: ChatEntityId) => {
   }
 };
 
-const handleOpenMatch = (match: Match) => {
-  const targetChatId = chatStore.openOrCreateDirectChat('DATE', {
-    id: `date-match-${match.id}`,
+const handleOpenMatch = async (match: Match) => {
+  if (match.chatRoomId) {
+    navigateToDateChat(match.chatRoomId);
+    return;
+  }
+  const targetChatId = await chatStore.openOrCreateDirectChat('DATE', {
+    id: match.userId,
     name: match.name,
     avatarUrl: match.image,
   });
-  navigateToDateChat(targetChatId);
+  if (targetChatId !== null) {
+    navigateToDateChat(targetChatId);
+  }
 };
 
 const handleOpenChat = (chat: Chat) => {
   datingStore.markChatAsRead(chat.id);
-  const targetChatId = chatStore.openOrCreateDirectChat('DATE', {
-    id: `date-chat-${chat.id}`,
-    name: chat.name,
-    avatarUrl: chat.image,
-  });
-  navigateToDateChat(targetChatId);
+  navigateToDateChat(chat.id);
 };
 
 watch(newMatchSeq, (nextVal, prevVal) => {

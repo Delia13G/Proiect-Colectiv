@@ -10,7 +10,7 @@ import type {
   ToggleDailyAnswerLikeResponse,
 } from '../types/dailyQuestion';
 
-const USE_MOCK = import.meta.env.VITE_USE_DAILY_QUESTION_MOCK !== 'false';
+const USE_MOCK = import.meta.env.VITE_USE_DAILY_QUESTION_MOCK === 'true';
 const ASSIGNED_STORAGE_PREFIX = 'cliq:daily-q:assigned:';
 const ANSWERED_STORAGE_PREFIX = 'cliq:daily-q:answered:';
 const LIKES_STORAGE_PREFIX = 'cliq:daily-q:likes:';

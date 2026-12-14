@@ -592,25 +592,25 @@ onUnmounted(() => {
             type="text"
             inputmode="email"
             autocomplete="email"
-            autocapitalize="none"
-            autocorrect="off"
-            spellcheck="false"
-            aria-required="true"
+            readonly
+            aria-readonly="true"
             :maxlength="MAX_EMAIL_LENGTH"
             :disabled="disabled"
             :value="modelValue.email"
             :aria-invalid="Boolean(errors.email)"
             :aria-describedby="errors.email ? errorId('email') : undefined"
             placeholder="name@university.edu"
-            @input="patchCore('email', ($event.target as HTMLInputElement).value)"
-            class="w-full rounded-xl bg-slate-950/70 border py-2.5 pl-10 pr-3.5 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:ring-2 transition-colors disabled:opacity-50"
+            class="w-full rounded-xl bg-slate-950/40 border py-2.5 pl-10 pr-3.5 text-xs text-slate-400 placeholder:text-slate-500 cursor-not-allowed focus:outline-none focus:ring-2 transition-colors disabled:opacity-50"
             :class="
               errors.email
                 ? 'border-rose-500/50 focus:ring-rose-500/40'
-                : `border-white/10 ${lensTheme.ring}`
+                : 'border-white/5 focus:ring-slate-600/40'
             "
           />
         </div>
+        <p v-if="!errors.email" class="text-[11px] text-slate-500">
+          Account email is linked to your login and cannot be changed here.
+        </p>
         <p
           v-if="errors.email"
           :id="errorId('email')"
