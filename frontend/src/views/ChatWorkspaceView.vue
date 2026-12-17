@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref, computed, watch, onMounted, onUnmounted, useId } from 'vue';
 import { useRouter } from 'vue-router';
-import { MessageSquare, MessageSquarePlus, Sparkles, ArrowLeft } from 'lucide-vue-next';
+import { MessageSquare, MessageSquarePlus, Sparkles, ArrowLeft, Loader2 } from 'lucide-vue-next';
 import ChatListView from '../components/chat/ChatListView.vue';
 import MainChatView from '../components/chat/MainChatView.vue';
 import NewChatModal from '../components/chat/NewChatModal.vue';
@@ -70,8 +70,16 @@ const activeChat = computed(() =>
 const hasOpenChat = computed(
   () => currentChatId.value !== null && activeChat.value !== null
 );
+const isLoadingWorkspace = computed(
+  () => chatStore.isLoadingChatsByLens[props.activeLens] || chatStore.isLoadingActiveChat
+);
+
 const hasInvalidChatId = computed(
-  () => currentChatId.value !== null && activeChat.value === null
+  () =>
+    currentChatId.value !== null &&
+    activeChat.value === null &&
+    !isLoadingWorkspace.value &&
+    chatStore.chatsLoadedByLens[props.activeLens]
 );
 
 const activeIsGroup = computed(() => Boolean(activeChat.value?.isGroup));
@@ -103,23 +111,27 @@ const effectiveCurrentUserAvatar = computed(
 );
 
 watch(
-  [currentChatId, activeChat],
-  ([id, chat]) => {
-    if (id === null || !chat) {
-      isProfilePanelOpen.value = false;
-      return;
-    }
-    chatStore.markChatAsRead(props.activeLens, id);
+  () => props.activeLens,
+  (lens) => {
+    isNewChatModalOpen.value = false;
+    isProfilePanelOpen.value = false;
+    void chatStore.fetchChats(lens);
+    void chatStore.fetchContacts(lens);
   },
   { immediate: true }
 );
 
 watch(
-  () => props.activeLens,
-  () => {
-    isNewChatModalOpen.value = false;
-    isProfilePanelOpen.value = false;
-  }
+  [() => props.activeLens, currentChatId],
+  async ([lens, id]) => {
+    chatStore.setActiveViewingChat(lens, id);
+    if (id === null) {
+      isProfilePanelOpen.value = false;
+      return;
+    }
+    await chatStore.openChat(lens, id);
+  },
+  { immediate: true }
 );
 
 const navigateToChat = (id: ChatEntityId) => {
@@ -174,26 +186,26 @@ const handleToggleCall = (callType: ChatCallMode) => {
   chatStore.toggleCall(props.activeLens, activeChat.value.id, callType);
 };
 
-const handleLeaveGroup = () => {
+const handleLeaveGroup = async () => {
   if (!activeChat.value) return;
-  chatStore.leaveGroup(props.activeLens, activeChat.value.id);
+  await chatStore.leaveGroup(props.activeLens, activeChat.value.id);
   isProfilePanelOpen.value = false;
   void router.push({ name: chatRouteName.value });
 };
 
-const handleAddMemberToGroup = (contact: ChatContact) => {
+const handleAddMemberToGroup = async (contact: ChatContact) => {
   if (!activeChat.value) return;
-  chatStore.addMemberToGroup(activeChat.value.id, contact);
+  await chatStore.addMemberToGroup(activeChat.value.id, contact);
 };
 
-const handleToggleGroupAdmin = (memberId: string) => {
+const handleToggleGroupAdmin = async (memberId: string) => {
   if (!activeChat.value) return;
-  chatStore.toggleGroupAdmin(activeChat.value.id, memberId);
+  await chatStore.toggleGroupAdmin(activeChat.value.id, memberId);
 };
 
-const handleRemoveMemberFromGroup = (memberId: string) => {
+const handleRemoveMemberFromGroup = async (memberId: string) => {
   if (!activeChat.value) return;
-  chatStore.removeMemberFromGroup(props.activeLens, activeChat.value.id, memberId);
+  await chatStore.removeMemberFromGroup(props.activeLens, activeChat.value.id, memberId);
 };
 
 const handleOpenMutualGroup = (groupName: string) => {
@@ -204,26 +216,29 @@ const handleOpenMutualGroup = (groupName: string) => {
   }
 };
 
-const handleMessageMember = (member: {
+const handleMessageMember = async (member: {
   id: string;
   name: string;
   avatarUrl?: string | null;
 }) => {
-  const targetId = chatStore.openOrCreateDirectChat(props.activeLens, member);
+  const targetId = await chatStore.openOrCreateDirectChat(props.activeLens, member);
+  if (targetId === null) return;
   profilePanelTab.value = 'about';
   navigateToChat(targetId);
 };
 
-const handleMentionClick = (username: string) => {
+const handleMentionClick = async (username: string) => {
   if (username.toLowerCase() === chatStore.currentUsername.toLowerCase()) return;
   const contact = chatStore.findContactByUsername(props.activeLens, username);
   if (!contact) return;
-  const targetId = chatStore.openOrCreateDirectChat(props.activeLens, {
+  const targetId = await chatStore.openOrCreateDirectChat(props.activeLens, {
     id: contact.id,
     name: contact.name,
     avatarUrl: contact.avatarUrl,
   });
-  navigateToChat(targetId);
+  if (targetId !== null) {
+    navigateToChat(targetId);
+  }
 };
 
 const handleOpenExistingFromModal = (existingId: ChatEntityId) => {
@@ -231,10 +246,12 @@ const handleOpenExistingFromModal = (existingId: ChatEntityId) => {
   navigateToChat(existingId);
 };
 
-const handleCreateChat = (payload: CreateChatPayload) => {
-  const newId = chatStore.createChat(props.activeLens, payload);
+const handleCreateChat = async (payload: CreateChatPayload) => {
+  const newId = await chatStore.createChat(props.activeLens, payload);
   isNewChatModalOpen.value = false;
-  navigateToChat(newId);
+  if (newId !== null) {
+    navigateToChat(newId);
+  }
 };
 
 const handleMessageSent = (
@@ -276,6 +293,11 @@ const handleClearChat = () => {
   chatStore.clearChat(props.activeLens, activeChat.value.id);
 };
 
+const handleTyping = (isTyping: boolean) => {
+  if (!activeChat.value) return;
+  chatStore.sendTyping(activeChat.value.id, isTyping);
+};
+
 const isEditableTarget = (target: EventTarget | null): boolean => {
   if (!(target instanceof HTMLElement)) return false;
   if (target.isContentEditable) return true;
@@ -315,6 +337,7 @@ onMounted(() => {
 });
 
 onUnmounted(() => {
+  chatStore.setActiveViewingChat(null, null);
   if (typeof window !== 'undefined') {
     window.removeEventListener('keydown', handleGlobalShortcut);
   }
@@ -374,6 +397,7 @@ onUnmounted(() => {
         @open-profile="handleOpenProfile"
         @open-members="handleOpenMembers"
         @toggle-mute="chatStore.setMuted(activeLens, activeChat.id, $event)"
+        @typing="handleTyping"
         @send-message="handleMessageSent"
         @edit-message="handleMessageEdited"
         @delete-message="handleMessageDeleted"
@@ -382,6 +406,14 @@ onUnmounted(() => {
         @clear-chat="handleClearChat"
         @mention-click="handleMentionClick"
       />
+
+      <div
+        v-else-if="currentChatId !== null && isLoadingWorkspace"
+        class="flex-1 flex flex-col items-center justify-center p-8 text-center bg-slate-950/40 select-none"
+      >
+        <Loader2 :size="26" class="animate-spin text-slate-400 mb-3" aria-hidden="true" />
+        <p class="text-xs text-slate-400">Loading conversation...</p>
+      </div>
 
       <div
         v-else-if="hasInvalidChatId"

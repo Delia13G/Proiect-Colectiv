@@ -1,22 +1,5 @@
 package com.proiect.pro;
 
-import com.proiect.common.ChatProvisioningService;
-import com.proiect.common.LensType;
-import com.proiect.common.NotificationPublisher;
-import com.proiect.common.PageResponse;
-import com.proiect.profile.Profile;
-import com.proiect.profile.ProfilePhoto;
-import com.proiect.profile.User;
-import io.quarkus.panache.common.Sort;
-import jakarta.enterprise.context.ApplicationScoped;
-import jakarta.inject.Inject;
-import jakarta.persistence.TypedQuery;
-import jakarta.transaction.Transactional;
-import jakarta.ws.rs.BadRequestException;
-import jakarta.ws.rs.ForbiddenException;
-import jakarta.ws.rs.NotFoundException;
-import jakarta.ws.rs.WebApplicationException;
-import jakarta.ws.rs.core.Response;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -29,6 +12,25 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.stream.Collectors;
+
+import com.proiect.common.ChatProvisioningService;
+import com.proiect.common.LensType;
+import com.proiect.common.NotificationPublisher;
+import com.proiect.common.PageResponse;
+import com.proiect.profile.Profile;
+import com.proiect.profile.ProfilePhoto;
+import com.proiect.profile.User;
+
+import io.quarkus.panache.common.Sort;
+import jakarta.enterprise.context.ApplicationScoped;
+import jakarta.inject.Inject;
+import jakarta.persistence.TypedQuery;
+import jakarta.transaction.Transactional;
+import jakarta.ws.rs.BadRequestException;
+import jakarta.ws.rs.ForbiddenException;
+import jakarta.ws.rs.NotFoundException;
+import jakarta.ws.rs.WebApplicationException;
+import jakarta.ws.rs.core.Response;
 
 @ApplicationScoped
 public class ProService {
@@ -204,9 +206,11 @@ public class ProService {
                 }
             }
 
-            String avatar = (u.avatarUrl != null && !u.avatarUrl.isBlank())
-                ? u.avatarUrl
-                : fallbackPhotoByProfileId.get(p.id);
+            String avatar = firstNonBlank(
+                p.avatarOverrideUrl,
+                u.avatarUrl,
+                fallbackPhotoByProfileId.get(p.id)
+            );
 
             String role = firstNonBlank(p.role, p.occupation, "Student");
 

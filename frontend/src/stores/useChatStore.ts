@@ -1,7 +1,19 @@
 import { defineStore } from 'pinia';
 import { ref } from 'vue';
 import { useChatDrafts } from '../composables/useChatDrafts';
-import { foldText } from '../utils/text';
+import {
+  chatService,
+  type BackendChatContactDto,
+  type BackendChatDetailDto,
+  type BackendChatGroupDto,
+  type BackendChatListItemDto,
+  type BackendChatMessageDto,
+  type BackendChatProfileDetailsDto,
+  type SendMessageApiPayload,
+} from '../services/chatService';
+import { ChatSocketClient, type RealtimeEventEnvelope } from '../services/chatSocket';
+import { mediaService } from '../services/mediaService';
+import { normalizePresenceStatus } from '../utils/presence';
 import { sanitizeSafeUrl } from '../utils/url';
 import type {
   ChatCallControls,
@@ -17,12 +29,15 @@ import type {
   ChatMessage,
   ChatMessageAttachment,
   ChatMessagePreviewKind,
+  ChatMessageStatus,
+  ChatMessageType,
   ChatProfileDetails,
   ChatSendPayload,
   ChatSharedFileItem,
   ChatUser,
   CreateChatPayload,
 } from '../types/chat';
+import { useNotificationStore } from './useNotificationStore';
 
 export type CallMode = ChatCallMode;
 
@@ -45,7 +60,27 @@ export interface SocialChatBridgeInput {
   isGroup?: boolean;
 }
 
+interface FailedMessageAttempt {
+  lens: ChatLens;
+  chatId: ChatEntityId;
+  payload: ChatSendPayload;
+  meta: { replyToId?: ChatEntityId };
+}
+
+const ALL_LENSES: readonly ChatLens[] = ['PRO', 'SOCIAL', 'DATE'] as const;
+
 const toKey = (id: ChatEntityId): string => String(id);
+
+const parseNumericId = (raw: ChatEntityId | null | undefined): number | null => {
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw === 'number') {
+    return Number.isInteger(raw) && raw > 0 ? raw : null;
+  }
+  const cleaned = raw.trim().replace(/^daily-q-/i, '');
+  if (!/^\d+$/.test(cleaned)) return null;
+  const parsed = Number(cleaned);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
+};
 
 const formatDurationSeconds = (secs: number): string => {
   const safe = Number.isFinite(secs) && secs > 0 ? Math.floor(secs) : 0;
@@ -70,6 +105,50 @@ const formatFileMeta = (fileName: string, fileSize?: number | string): string =>
     sizeLabel = fileSize.trim();
   }
   return sizeLabel ? `${ext} · ${sizeLabel}` : ext;
+};
+
+const normalizeMessageType = (raw?: string | null): ChatMessageType => {
+  const value = raw?.trim().toLowerCase();
+  if (
+    value === 'text' ||
+    value === 'image' ||
+    value === 'audio' ||
+    value === 'file' ||
+    value === 'attachments'
+  ) {
+    return value;
+  }
+  return 'text';
+};
+
+const normalizeMessageStatus = (raw?: string | null): ChatMessageStatus => {
+  const value = raw?.trim().toLowerCase();
+  if (
+    value === 'sending' ||
+    value === 'sent' ||
+    value === 'delivered' ||
+    value === 'read' ||
+    value === 'failed'
+  ) {
+    return value;
+  }
+  return 'sent';
+};
+
+const normalizePreviewKind = (raw?: string | null): ChatMessagePreviewKind => {
+  const value = raw?.trim().toLowerCase();
+  if (
+    value === 'text' ||
+    value === 'image' ||
+    value === 'audio' ||
+    value === 'file' ||
+    value === 'video' ||
+    value === 'call' ||
+    value === 'missed-call'
+  ) {
+    return value;
+  }
+  return 'text';
 };
 
 const resolveMessagePreview = (
@@ -119,406 +198,201 @@ const resolveMessagePreview = (
   return { message: trimmedText, kind: 'text' };
 };
 
-const slugifyUsername = (name: string): string =>
-  foldText(name)
-    .replace(/[^a-z0-9]+/g, '.')
-    .replace(/^\.|\.$/g, '');
-
 const sanitizeUnreadCount = (value: number | undefined): number =>
   typeof value === 'number' && Number.isFinite(value) && value > 0
     ? Math.floor(value)
     : 0;
+
+const formatShortDate = (iso: string | null | undefined): string | undefined => {
+  if (!iso) return undefined;
+  const parsed = new Date(iso);
+  if (Number.isNaN(parsed.getTime())) return undefined;
+  return parsed.toLocaleDateString('en-US', {
+    month: 'short',
+    day: 'numeric',
+    year: 'numeric',
+  });
+};
+
+const mapChatListItem = (dto: BackendChatListItemDto): ChatListItem => ({
+  id: dto.id,
+  name: dto.name,
+  message: dto.message ?? (dto.isGroup ? 'No messages yet' : 'Start the conversation...'),
+  lastMessageKind: normalizePreviewKind(dto.lastMessageKind),
+  lastMessageSenderName: dto.lastMessageSenderName ?? null,
+  lastMessageAt: dto.lastMessageAt ?? null,
+  unread: sanitizeUnreadCount(dto.unread),
+  avatarUrl: dto.avatarUrl ?? null,
+  isGroup: Boolean(dto.isGroup),
+  status: normalizePresenceStatus(dto.status),
+  isPinned: Boolean(dto.isPinned),
+  isMuted: Boolean(dto.isMuted),
+  isLastMessageMine: Boolean(dto.isLastMessageMine),
+  deliveryStatus: dto.deliveryStatus ? normalizeMessageStatus(dto.deliveryStatus) : undefined,
+});
+
+const mapContactDto = (dto: BackendChatContactDto): ChatContact => ({
+  id: dto.id,
+  name: dto.name,
+  username: dto.username,
+  avatarUrl: dto.avatarUrl ?? null,
+  role: dto.role ?? undefined,
+  status: normalizePresenceStatus(dto.status),
+  badge: dto.badge ?? undefined,
+});
+
+const mapMessageDto = (dto: BackendChatMessageDto): ChatMessage => {
+  const mappedAttachments: ChatMessageAttachment[] = (dto.attachments ?? [])
+    .filter((att) => att.kind === 'image' || att.kind === 'file')
+    .map((att) => ({
+      id: att.id,
+      url: att.url,
+      kind: att.kind === 'image' ? 'image' : 'file',
+      fileName: att.fileName ?? undefined,
+      fileSize: att.fileSize ?? undefined,
+      mimeType: att.mimeType ?? undefined,
+      width: att.width ?? undefined,
+      height: att.height ?? undefined,
+    }));
+
+  const normalizedReactions: Record<string, ChatEntityId[]> | undefined = dto.reactions
+    ? Object.fromEntries(
+        Object.entries(dto.reactions).map(([emoji, ids]) => [
+          emoji,
+          ids.map((id) => String(id)),
+        ])
+      )
+    : undefined;
+
+  return {
+    id: dto.id,
+    text: dto.text ?? '',
+    isMine: Boolean(dto.isMine),
+    timestamp: dto.timestamp,
+    status: normalizeMessageStatus(dto.status),
+    type: normalizeMessageType(dto.type),
+    reactions: normalizedReactions,
+    attachment: dto.attachment ?? undefined,
+    attachments: mappedAttachments.length > 0 ? mappedAttachments : undefined,
+    fileName: dto.fileName ?? undefined,
+    fileSize: dto.fileSize ?? undefined,
+    duration: dto.duration ?? undefined,
+    waveform: dto.waveform ?? undefined,
+    replyToId: dto.replyToId ?? undefined,
+    isEdited: Boolean(dto.isEdited),
+    isDeleted: Boolean(dto.isDeleted),
+    senderId: String(dto.senderId),
+    senderName: dto.senderName,
+    senderAvatar: dto.senderAvatar ?? null,
+  };
+};
+
+const mapProfileDetailsDto = (
+  dto: BackendChatProfileDetailsDto | null
+): ChatProfileDetails | null => {
+  if (!dto) return null;
+  return {
+    username: dto.username ?? undefined,
+    bio: dto.bio ?? undefined,
+    role: dto.role ?? undefined,
+    organization: dto.organization ?? undefined,
+    location: dto.location ?? undefined,
+    verified: Boolean(dto.verified),
+    tags: dto.tags ?? undefined,
+    links: dto.links ?? undefined,
+    mutualGroups: dto.mutualGroups ?? undefined,
+    promptQuestion: dto.promptQuestion ?? undefined,
+    promptAnswer: dto.promptAnswer ?? undefined,
+    description: dto.description ?? undefined,
+    createdAt: formatShortDate(dto.createdAt),
+    adminIds: dto.adminIds ? dto.adminIds.map((id) => String(id)) : undefined,
+  };
+};
+
+const mapGroupDto = (
+  dto: BackendChatGroupDto | null,
+  currentUserIdStr: string
+): ChatGroupSubject | null => {
+  if (!dto) return null;
+  return {
+    id: String(dto.id),
+    name: dto.name,
+    avatarUrl: dto.avatarUrl ?? null,
+    membersCount: dto.membersCount,
+    onlineCount: dto.onlineCount,
+    isMuted: Boolean(dto.isMuted),
+    typingUsers: [],
+    members: (dto.members ?? [])
+      .filter((m) => String(m.id) !== currentUserIdStr)
+      .map((m) => ({
+        id: String(m.id),
+        name: m.name,
+        avatarUrl: m.avatarUrl ?? null,
+      })),
+  };
+};
+
+const resolveAudioExtension = (mimeType: string): string => {
+  const lower = mimeType.toLowerCase();
+  if (lower.includes('ogg')) return 'ogg';
+  if (lower.includes('mp4') || lower.includes('m4a')) return 'm4a';
+  if (lower.includes('wav')) return 'wav';
+  if (lower.includes('mpeg') || lower.includes('mp3')) return 'mp3';
+  return 'webm';
+};
+
+const createEmptyLensRecord = <T>(): Record<ChatLens, T[]> => ({
+  PRO: [],
+  SOCIAL: [],
+  DATE: [],
+});
 
 let detachNetworkListeners: (() => void) | null = null;
 
 export const useChatStore = defineStore('chat', () => {
   const { clearDraft } = useChatDrafts();
 
-  const currentUserId = ref<string>('me');
-  const currentUserName = ref<string>('Andrei');
-  const currentUsername = ref<string>('andrei');
-  const currentUserAvatarUrl = ref<string | null>(
-    'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=100&auto=format&fit=crop&q=80'
-  );
+  const currentUserId = ref<string>('');
+  const currentUserName = ref<string>('');
+  const currentUsername = ref<string>('');
+  const currentUserAvatarUrl = ref<string | null>(null);
 
   const connectionStatus = ref<ChatConnectionStatus>(
-    typeof navigator !== 'undefined' && navigator.onLine === false ? 'offline' : 'connected'
+    typeof navigator !== 'undefined' && navigator.onLine === false ? 'offline' : 'offline'
   );
 
-  if (typeof window !== 'undefined') {
-    detachNetworkListeners?.();
-    const handleOnline = () => {
-      connectionStatus.value = 'connected';
-    };
-    const handleOffline = () => {
-      connectionStatus.value = 'offline';
-    };
-    window.addEventListener('online', handleOnline);
-    window.addEventListener('offline', handleOffline);
-    detachNetworkListeners = () => {
-      window.removeEventListener('online', handleOnline);
-      window.removeEventListener('offline', handleOffline);
-    };
-  }
-
-  const contactsByLens = ref<Record<ChatLens, ChatContact[]>>({
-    PRO: [
-      {
-        id: 'u1',
-        name: 'Andreea Ionescu',
-        username: 'andreea.ionescu',
-        avatarUrl: 'https://i.pravatar.cc/150?img=16',
-        role: 'UI/UX Designer · UBB CS',
-        status: 'online',
-      },
-      {
-        id: 'u2',
-        name: 'Pavel Manolescu',
-        username: 'pavel.manolescu',
-        avatarUrl: 'https://i.pravatar.cc/150?img=33',
-        role: 'Backend Dev · Quarkus',
-        status: 'online',
-      },
-      {
-        id: 'u3',
-        name: 'Mihai (Mentor)',
-        username: 'mihai.mentor',
-        avatarUrl: 'https://i.pravatar.cc/150?img=11',
-        role: 'Senior Architect',
-        status: 'away',
-      },
-      {
-        id: 'u4',
-        name: 'Elena Radu',
-        username: 'elena.radu',
-        avatarUrl: null,
-        role: 'ML & Data Engineering',
-        status: 'online',
-      },
-      {
-        id: 'u5',
-        name: 'Vlad Georgescu',
-        username: 'vlad.georgescu',
-        avatarUrl: 'https://i.pravatar.cc/150?img=12',
-        role: 'DevOps & Cloud',
-        status: 'offline',
-      },
-      {
-        id: 'u6',
-        name: 'Diana Popa',
-        username: 'diana.popa',
-        avatarUrl: 'https://i.pravatar.cc/150?img=45',
-        role: 'QA & Automation',
-        status: 'busy',
-      },
-    ],
-    SOCIAL: [
-      {
-        id: 's1',
-        name: 'Alex Marin',
-        username: 'alex.marin',
-        avatarUrl: 'https://i.pravatar.cc/150?img=15',
-        role: '6 mutual friends · Cluj',
-        status: 'online',
-      },
-      {
-        id: 's2',
-        name: 'Ioana Stan',
-        username: 'ioana.stan',
-        avatarUrl: 'https://i.pravatar.cc/150?img=32',
-        role: 'Running Club · UBB',
-        status: 'online',
-      },
-      {
-        id: 's3',
-        name: 'Radu Munteanu',
-        username: 'radu.m',
-        avatarUrl: null,
-        role: '3 mutual friends',
-        status: 'away',
-      },
-    ],
-    DATE: [
-      {
-        id: 'd1',
-        name: 'Maria Dumitru',
-        username: 'maria.d',
-        avatarUrl: 'https://i.pravatar.cc/150?img=47',
-        role: 'Matched 2h ago · Cluj-Napoca',
-        status: 'online',
-        badge: 'New Match',
-      },
-      {
-        id: 'd2',
-        name: 'Teodora Vasile',
-        username: 'teodora.v',
-        avatarUrl: 'https://i.pravatar.cc/150?img=44',
-        role: 'Matched yesterday',
-        status: 'away',
-      },
-    ],
+  const contactsByLens = ref<Record<ChatLens, ChatContact[]>>(createEmptyLensRecord());
+  const chatsByLens = ref<Record<ChatLens, ChatListItem[]>>(createEmptyLensRecord());
+  const chatsLoadedByLens = ref<Record<ChatLens, boolean>>({
+    PRO: false,
+    SOCIAL: false,
+    DATE: false,
   });
-
-  const seedNow = Date.now();
-  const oneMin = 60_000;
-  const oneDay = 24 * 60 * oneMin;
-
-  const chatsByLens = ref<Record<ChatLens, ChatListItem[]>>({
-    PRO: [
-      {
-        id: 1,
-        name: 'Andreea Ionescu',
-        message: 'Almost done. I just need to fix the sidebar styling.',
-        lastMessageAt: seedNow - 8 * oneMin,
-        unread: 2,
-        avatarUrl: 'https://i.pravatar.cc/150?img=16',
-        status: 'online',
-        isPinned: true,
-      },
-      {
-        id: 2,
-        name: 'Proiect Colectiv Team',
-        message: 'Perfect, tocmai am terminat refactorul pe header, input și bule. Dau push imediat.',
-        lastMessageAt: seedNow - 10 * oneMin,
-        unread: 0,
-        avatarUrl: 'https://i.pravatar.cc/150?img=33',
-        isGroup: true,
-        isMuted: false,
-        isLastMessageMine: true,
-        deliveryStatus: 'read',
-      },
-      {
-        id: 3,
-        name: 'Mihai (Mentor)',
-        message: 'Let me know if you need help with the API.',
-        lastMessageAt: seedNow - 2 * oneDay - 12 * oneMin,
-        unread: 0,
-        avatarUrl: 'https://i.pravatar.cc/150?img=11',
-        status: 'away',
-        isLastMessageMine: false,
-      },
-    ],
-    SOCIAL: [
-      {
-        id: 201,
-        name: 'Alex Marin',
-        message: 'Mergem diseară la sală sau în parc?',
-        lastMessageAt: seedNow - 20 * oneMin,
-        unread: 1,
-        avatarUrl: 'https://i.pravatar.cc/150?img=15',
-        status: 'online',
-      },
-    ],
-    DATE: [
-      {
-        id: 301,
-        name: 'Maria Dumitru',
-        message: 'Hey! Am văzut că ești tot la UBB Cluj.',
-        lastMessageAt: seedNow - 120 * oneMin,
-        unread: 1,
-        avatarUrl: 'https://i.pravatar.cc/150?img=47',
-        status: 'online',
-      },
-    ],
+  const isLoadingChatsByLens = ref<Record<ChatLens, boolean>>({
+    PRO: false,
+    SOCIAL: false,
+    DATE: false,
   });
+  const isLoadingActiveChat = ref<boolean>(false);
 
-  const profilesByChatId = ref<Record<string, ChatProfileDetails>>({
-    '1': {
-      username: 'andreea.ionescu',
-      bio: 'Product-focused frontend & UI/UX designer crafting dark-mode interfaces and design systems.',
-      role: 'UI/UX Designer · Frontend',
-      organization: 'UBB · Faculty of Mathematics and Computer Science',
-      location: 'Cluj-Napoca, Romania',
-      verified: true,
-      tags: ['Figma', 'Vue 3', 'Tailwind CSS', 'Design Systems', 'TypeScript'],
-      links: [
-        { label: 'GitHub · @andreea-ui', url: 'https://github.com' },
-        { label: 'Portfolio & Case Studies', url: 'https://dribbble.com' },
-      ],
-      mutualGroups: ['Proiect Colectiv Team'],
-      promptQuestion: 'Currently building',
-      promptAnswer: 'Interactive split-view messaging & adaptive lens themes for Cliq.',
-    },
-    '2': {
-      description:
-        'Core engineering channel for the Cliq platform — coordinating Vue 3 frontend, Quarkus APIs, PostgreSQL schema, and sprint demos.',
-      createdAt: 'Oct 14, 2026',
-      adminIds: ['me', 'u1', 'u2'],
-    },
-    '3': {
-      username: 'mihai.mentor',
-      bio: 'Staff backend architect mentoring student teams on distributed systems, clean APIs, and production readiness.',
-      role: 'Senior Software Architect & Mentor',
-      organization: 'Industry Partner · UBB Proiect Colectiv',
-      location: 'Cluj-Napoca, Romania',
-      verified: true,
-      tags: ['Quarkus', 'PostgreSQL', 'System Design', 'WebSockets', 'Docker'],
-      links: [{ label: 'LinkedIn Profile', url: 'https://linkedin.com' }],
-      mutualGroups: ['Proiect Colectiv Team'],
-    },
-    '201': {
-      username: 'alex.marin',
-      bio: 'Coffee, calisthenics, and weekend hikes around Cluj.',
-      location: 'Cluj-Napoca, Romania',
-      tags: ['Calisthenics', 'Board Games', 'Specialty Coffee'],
-    },
-    '301': {
-      username: 'maria.d',
-      bio: 'Architecture student who loves indie concerts and late-night walks.',
-      location: 'Cluj-Napoca, Romania',
-      tags: ['Architecture', 'Photography', 'Indie Music'],
-      promptQuestion: 'Ideal Sunday',
-      promptAnswer: 'Matcha in the morning, gallery walk, and cooking pasta from scratch.',
-    },
-  });
-
-  const groupsById = ref<Record<string, ChatGroupSubject>>({
-    '2': {
-      id: '2',
-      name: 'Proiect Colectiv Team',
-      avatarUrl: 'https://i.pravatar.cc/150?img=33',
-      membersCount: 5,
-      onlineCount: 4,
-      typingUsers: [],
-      members: [
-        { id: 'u1', name: 'Andreea Ionescu', avatarUrl: 'https://i.pravatar.cc/150?img=16' },
-        { id: 'u2', name: 'Pavel Manolescu', avatarUrl: 'https://i.pravatar.cc/150?img=33' },
-        { id: 'u3', name: 'Mihai (Mentor)', avatarUrl: 'https://i.pravatar.cc/150?img=11' },
-        { id: 'u4', name: 'Elena Radu', avatarUrl: null },
-      ],
-    },
-  });
-
-  const buildInitialMessages = (): Record<string, ChatMessage[]> => ({
-    '1': [
-      {
-        id: 1,
-        text: 'Salut! Ai apucat să verifici noul design pentru fereastra de chat?',
-        isMine: false,
-        timestamp: new Date(seedNow - oneDay - 15 * oneMin),
-        status: 'read',
-        type: 'text',
-      },
-      {
-        id: 2,
-        text: 'Da, arată super curat. Am pregătit și tipurile în `src/types/chat.ts`:\n```ts\nexport type ChatLens = "PRO" | "SOCIAL" | "DATE";\n```',
-        isMine: true,
-        senderId: 'me',
-        timestamp: new Date(seedNow - oneDay - 12 * oneMin),
-        status: 'read',
-        type: 'text',
-        reactions: { '❤️': ['u1'] },
-      },
-      {
-        id: 3,
-        text: 'Almost done. I just need to fix the sidebar styling — vezi referința aici https://tailwindcss.com/docs',
-        isMine: false,
-        timestamp: new Date(seedNow - 8 * oneMin),
-        status: 'read',
-        type: 'text',
-        replyToId: 2,
-      },
-    ],
-    '2': [
-      {
-        id: 101,
-        text: 'Hey team, am urcat schema nouă de PostgreSQL pe branch-ul `feat/chat-api`.',
-        isMine: false,
-        senderId: 'u2',
-        senderName: 'Pavel Manolescu',
-        senderAvatar: 'https://i.pravatar.cc/150?img=33',
-        timestamp: new Date(seedNow - oneDay - 40 * oneMin),
-        status: 'read',
-        type: 'text',
-      },
-      {
-        id: 102,
-        text: 'Puteți rula migrarea cu:\n```bash\ndocker compose up -d db\n./mvnw quarkus:dev\n```',
-        isMine: false,
-        senderId: 'u2',
-        senderName: 'Pavel Manolescu',
-        senderAvatar: 'https://i.pravatar.cc/150?img=33',
-        timestamp: new Date(seedNow - oneDay - 38 * oneMin),
-        status: 'read',
-        type: 'text',
-        reactions: { '👍': ['me', 'u1'] },
-      },
-      {
-        id: 103,
-        text: 'Super, am verificat endpoint-ul și merge curat! @andrei putem lega componentele de chat azi.',
-        isMine: false,
-        senderId: 'u1',
-        senderName: 'Andreea Ionescu',
-        senderAvatar: 'https://i.pravatar.cc/150?img=16',
-        timestamp: new Date(seedNow - 25 * oneMin),
-        status: 'read',
-        type: 'text',
-        replyToId: 101,
-      },
-      {
-        id: 104,
-        text: 'Perfect, tocmai am terminat refactorul pe header, input și bule. Dau push imediat.',
-        isMine: true,
-        senderId: 'me',
-        timestamp: new Date(seedNow - 10 * oneMin),
-        status: 'read',
-        type: 'text',
-        replyToId: 103,
-      },
-    ],
-    '3': [
-      {
-        id: 201,
-        text: 'Salut Mihai! Am început integrarea front-end pentru modulul de chat.',
-        isMine: true,
-        senderId: 'me',
-        timestamp: new Date(seedNow - 2 * oneDay - 30 * oneMin),
-        status: 'read',
-        type: 'text',
-      },
-      {
-        id: 202,
-        text: 'Let me know if you need help with the API.',
-        isMine: false,
-        timestamp: new Date(seedNow - 2 * oneDay - 12 * oneMin),
-        status: 'read',
-        type: 'text',
-      },
-    ],
-    '201': [
-      {
-        id: 301,
-        text: 'Mergem diseară la sală sau în parc?',
-        isMine: false,
-        timestamp: new Date(seedNow - 20 * oneMin),
-        status: 'read',
-        type: 'text',
-      },
-    ],
-    '301': [
-      {
-        id: 401,
-        text: 'Hey! Am văzut că ești tot la UBB Cluj.',
-        isMine: false,
-        timestamp: new Date(seedNow - 120 * oneMin),
-        status: 'read',
-        type: 'text',
-      },
-    ],
-  });
-
-  const messagesByChatId = ref<Record<string, ChatMessage[]>>(buildInitialMessages());
-  const directContactIdByChatId = ref<Record<string, string>>({
-    '1': 'u1',
-    '3': 'u3',
-    '201': 's1',
-    '301': 'd1',
-  });
+  const profilesByChatId = ref<Record<string, ChatProfileDetails>>({});
+  const groupsById = ref<Record<string, ChatGroupSubject>>({});
+  const messagesByChatId = ref<Record<string, ChatMessage[]>>({});
+  const directContactIdByChatId = ref<Record<string, string>>({});
   const blockedChatIds = ref<Record<string, boolean>>({});
+
+  const activeViewingLens = ref<ChatLens | null>(null);
+  const activeViewingChatKey = ref<string | null>(null);
 
   const activeCall = ref<ActiveCallRecord | null>(null);
   const activeCallDuration = ref<string>('0:00');
   let callDurationTimer: ReturnType<typeof setInterval> | null = null;
+
+  const messageBlobUrlsByChat = new Map<string, Set<string>>();
+  const failedAttemptsByTempId = new Map<string, FailedMessageAttempt>();
+  const typingTimersByKey = new Map<string, ReturnType<typeof setTimeout>>();
+
+  let tempMsgSeq = 0;
 
   const stopCallTimer = () => {
     if (callDurationTimer !== null) {
@@ -535,18 +409,6 @@ export const useChatStore = defineStore('chat', () => {
     };
     update();
     callDurationTimer = setInterval(update, 1000);
-  };
-
-  const messageBlobUrlsByChat = new Map<string, Set<string>>();
-  const groupAvatarUrlByChat = new Map<string, string>();
-
-  let nextChatNumericId = 1000;
-  let lastGeneratedMsgId = Date.now();
-
-  const nextMessageId = (): number => {
-    const now = Date.now();
-    lastGeneratedMsgId = now > lastGeneratedMsgId ? now : lastGeneratedMsgId + 1;
-    return lastGeneratedMsgId;
   };
 
   const registerMessageBlobUrl = (chatKey: string, blob: File | Blob): string => {
@@ -595,22 +457,464 @@ export const useChatStore = defineStore('chat', () => {
     messageBlobUrlsByChat.delete(chatKey);
   };
 
-  const registerGroupAvatarUrl = (chatKey: string, file: File): string | null => {
-    if (typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') return null;
-    const prev = groupAvatarUrlByChat.get(chatKey);
-    if (prev) URL.revokeObjectURL(prev);
-    const url = URL.createObjectURL(file);
-    groupAvatarUrlByChat.set(chatKey, url);
-    return url;
+  const clearAllTypingTimers = () => {
+    typingTimersByKey.forEach((timer) => clearTimeout(timer));
+    typingTimersByKey.clear();
   };
 
-  const revokeGroupAvatarUrl = (chatKey: string) => {
-    if (typeof URL === 'undefined') return;
-    const prev = groupAvatarUrlByChat.get(chatKey);
-    if (!prev) return;
-    URL.revokeObjectURL(prev);
-    groupAvatarUrlByChat.delete(chatKey);
+  const findChatLocation = (
+    chatId: ChatEntityId
+  ): { lens: ChatLens; chat: ChatListItem } | null => {
+    const key = toKey(chatId);
+    for (const lens of ALL_LENSES) {
+      const found = chatsByLens.value[lens].find((c) => toKey(c.id) === key);
+      if (found) return { lens, chat: found };
+    }
+    return null;
   };
+
+  const upsertChatInLens = (lens: ChatLens, item: ChatListItem, moveToTop = false) => {
+    const key = toKey(item.id);
+    const list = chatsByLens.value[lens];
+    const idx = list.findIndex((c) => toKey(c.id) === key);
+
+    if (idx === -1) {
+      chatsByLens.value[lens] = [item, ...list];
+      return;
+    }
+
+    const merged: ChatListItem = {
+      ...list[idx],
+      ...item,
+    };
+
+    if (moveToTop) {
+      chatsByLens.value[lens] = [
+        merged,
+        ...list.slice(0, idx),
+        ...list.slice(idx + 1),
+      ];
+    } else {
+      const next = [...list];
+      next[idx] = merged;
+      chatsByLens.value[lens] = next;
+    }
+  };
+
+  const applyChatDetail = (detail: BackendChatDetailDto): ChatListItem => {
+    const mappedChat = mapChatListItem(detail.chat);
+    const key = toKey(mappedChat.id);
+    upsertChatInLens(detail.chat.lens, mappedChat, false);
+
+    if (detail.chat.otherUserId) {
+      directContactIdByChatId.value = {
+        ...directContactIdByChatId.value,
+        [key]: String(detail.chat.otherUserId),
+      };
+    }
+
+    blockedChatIds.value = {
+      ...blockedChatIds.value,
+      [key]: Boolean(detail.isBlocked || detail.blockedByOther),
+    };
+
+    const mappedProfile = mapProfileDetailsDto(detail.profile);
+    if (mappedProfile) {
+      profilesByChatId.value = {
+        ...profilesByChatId.value,
+        [key]: mappedProfile,
+      };
+    }
+
+    const mappedGroup = mapGroupDto(detail.group, currentUserId.value);
+    if (mappedGroup) {
+      const existingTyping = groupsById.value[key]?.typingUsers ?? [];
+      groupsById.value = {
+        ...groupsById.value,
+        [key]: {
+          ...mappedGroup,
+          typingUsers: existingTyping,
+        },
+      };
+    }
+
+    return mappedChat;
+  };
+
+  // =========================================================================
+  // WebSocket Real-Time Handling
+  // =========================================================================
+
+  const handleTypingEvent = (
+    lens: ChatLens | null,
+    chatId: number | null,
+    payload: { userId?: number; userName?: string; isTyping?: boolean }
+  ) => {
+    if (!chatId) return;
+    const key = toKey(chatId);
+    const resolvedLens = lens ?? findChatLocation(chatId)?.lens ?? null;
+    if (!resolvedLens) return;
+
+    const chat = getChatById(resolvedLens, chatId);
+    if (!chat) return;
+
+    const senderKey = `${key}:${payload.userId ?? 'unknown'}`;
+    const existingTimer = typingTimersByKey.get(senderKey);
+    if (existingTimer) {
+      clearTimeout(existingTimer);
+      typingTimersByKey.delete(senderKey);
+    }
+
+    const firstName = payload.userName?.trim().split(/\s+/)[0] || 'Someone';
+
+    const clearTypingState = () => {
+      if (chat.isGroup) {
+        const group = groupsById.value[key];
+        if (group) {
+          const nextUsers = (group.typingUsers ?? []).filter((u) => u !== firstName);
+          groupsById.value = {
+            ...groupsById.value,
+            [key]: { ...group, typingUsers: nextUsers },
+          };
+          chat.isTyping = nextUsers.length > 0;
+          chat.typingText =
+            nextUsers.length > 0
+              ? `${nextUsers[0]}${nextUsers.length > 1 ? ` +${nextUsers.length - 1}` : ''} typing...`
+              : null;
+        }
+      } else {
+        chat.isTyping = false;
+        chat.typingText = null;
+      }
+    };
+
+    if (payload.isTyping) {
+      if (chat.isGroup) {
+        const group = groupsById.value[key];
+        if (group) {
+          const existing = group.typingUsers ?? [];
+          const nextUsers = existing.includes(firstName) ? existing : [...existing, firstName];
+          groupsById.value = {
+            ...groupsById.value,
+            [key]: { ...group, typingUsers: nextUsers },
+          };
+          chat.isTyping = true;
+          chat.typingText = `${nextUsers[0]}${nextUsers.length > 1 ? ` +${nextUsers.length - 1}` : ''} typing...`;
+        }
+      } else {
+        chat.isTyping = true;
+        chat.typingText = 'typing...';
+      }
+
+      typingTimersByKey.set(
+        senderKey,
+        setTimeout(() => {
+          typingTimersByKey.delete(senderKey);
+          clearTypingState();
+        }, 4_500)
+      );
+    } else {
+      clearTypingState();
+    }
+  };
+
+  const handlePresenceChangedEvent = (payload: {
+    userId?: number;
+    status?: string;
+  }) => {
+    if (!payload.userId) return;
+    const targetUserKey = String(payload.userId);
+    const nextStatus = normalizePresenceStatus(payload.status) ?? 'offline';
+
+    for (const lens of ALL_LENSES) {
+      for (const chat of chatsByLens.value[lens]) {
+        if (!chat.isGroup && directContactIdByChatId.value[toKey(chat.id)] === targetUserKey) {
+          chat.status = nextStatus;
+        }
+      }
+
+      for (const contact of contactsByLens.value[lens]) {
+        if (toKey(contact.id) === targetUserKey) {
+          contact.status = nextStatus;
+        }
+      }
+    }
+  };
+
+  const handleRealtimeEvent = (envelope: RealtimeEventEnvelope) => {
+    const { eventType, lens, chatId, payload } = envelope;
+
+    switch (eventType) {
+      case 'MESSAGE_CREATED': {
+        const dto = payload as BackendChatMessageDto | null;
+        if (!dto || !dto.chatId) return;
+        const resolvedLens = lens ?? findChatLocation(dto.chatId)?.lens ?? null;
+        const mapped = mapMessageDto(dto);
+        const key = toKey(dto.chatId);
+
+        if (!resolvedLens) {
+          if (lens) void fetchChats(lens, true);
+          return;
+        }
+
+        const existingChat = getChatById(resolvedLens, dto.chatId);
+        if (!existingChat) {
+          void fetchChats(resolvedLens, true);
+          return;
+        }
+
+        const isViewing = activeViewingChatKey.value === key;
+        receiveIncomingMessage(resolvedLens, dto.chatId, mapped, isViewing);
+
+        if (isViewing && !mapped.isMine) {
+          socketClient.sendFrame({ type: 'MARK_READ', chatId: dto.chatId });
+        }
+        break;
+      }
+
+      case 'MESSAGE_UPDATED':
+      case 'MESSAGE_DELETED': {
+        const dto = payload as BackendChatMessageDto | null;
+        if (!dto || !dto.chatId) return;
+        const key = toKey(dto.chatId);
+        const mapped = mapMessageDto(dto);
+        const list = messagesByChatId.value[key] ?? [];
+        const idx = list.findIndex((m) => toKey(m.id) === toKey(mapped.id));
+        if (idx !== -1) {
+          const next = [...list];
+          next[idx] = mapped;
+          messagesByChatId.value = { ...messagesByChatId.value, [key]: next };
+
+          const resolvedLens = lens ?? findChatLocation(dto.chatId)?.lens ?? null;
+          const chat = resolvedLens ? getChatById(resolvedLens, dto.chatId) : null;
+          if (chat && idx === next.length - 1) {
+            const preview = resolveMessagePreview(mapped);
+            chat.message = preview.message;
+            chat.lastMessageKind = preview.kind;
+          }
+        }
+        break;
+      }
+
+      case 'MESSAGE_REACTION': {
+        const data = payload as {
+          messageId?: number;
+          reactions?: Record<string, number[]>;
+        } | null;
+        if (!chatId || !data?.messageId) return;
+        const key = toKey(chatId);
+        const list = messagesByChatId.value[key] ?? [];
+        const normalized: Record<string, ChatEntityId[]> = Object.fromEntries(
+          Object.entries(data.reactions ?? {}).map(([emoji, ids]) => [
+            emoji,
+            ids.map((id) => String(id)),
+          ])
+        );
+        messagesByChatId.value = {
+          ...messagesByChatId.value,
+          [key]: list.map((m) =>
+            toKey(m.id) === toKey(data.messageId!) ? { ...m, reactions: normalized } : m
+          ),
+        };
+        break;
+      }
+
+      case 'CHAT_READ': {
+        const data = payload as { userId?: number; lastReadMessageId?: number } | null;
+        if (!chatId || !data?.lastReadMessageId) return;
+        const key = toKey(chatId);
+        const lastReadId = data.lastReadMessageId;
+        const list = messagesByChatId.value[key] ?? [];
+        if (list.length > 0) {
+          messagesByChatId.value = {
+            ...messagesByChatId.value,
+            [key]: list.map((m) => {
+              const numId = parseNumericId(m.id);
+              if (m.isMine && numId !== null && numId <= lastReadId && m.status !== 'read') {
+                return { ...m, status: 'read' as const };
+              }
+              return m;
+            }),
+          };
+        }
+        const resolvedLens = lens ?? findChatLocation(chatId)?.lens ?? null;
+        const chat = resolvedLens ? getChatById(resolvedLens, chatId) : null;
+        if (chat && chat.isLastMessageMine) {
+          chat.deliveryStatus = 'read';
+        }
+        break;
+      }
+
+      case 'CHAT_CREATED':
+      case 'CHAT_UPDATED': {
+        if (lens) {
+          void fetchChats(lens, true);
+        }
+        if (chatId && activeViewingChatKey.value === toKey(chatId)) {
+          void chatService
+            .getChatDetails(chatId)
+            .then((detail) => applyChatDetail(detail))
+            .catch(() => {});
+        }
+        break;
+      }
+
+      case 'TYPING_START':
+      case 'TYPING_STOP': {
+        const data = (payload ?? {}) as {
+          userId?: number;
+          userName?: string;
+          isTyping?: boolean;
+        };
+        handleTypingEvent(lens, chatId, {
+          ...data,
+          isTyping: eventType === 'TYPING_START',
+        });
+        break;
+      }
+
+      case 'PRESENCE_CHANGED': {
+        handlePresenceChangedEvent(
+          (payload ?? {}) as { userId?: number; status?: string }
+        );
+        break;
+      }
+
+      case 'NOTIFICATION':
+      case 'NOTIFICATION_CREATED': {
+        useNotificationStore().handleRealtimeNotification(payload);
+        break;
+      }
+
+      default:
+        break;
+    }
+  };
+
+  const socketClient = new ChatSocketClient({
+    getToken: () =>
+      typeof localStorage !== 'undefined' ? localStorage.getItem('token') : null,
+    onStatusChange: (status) => {
+      connectionStatus.value = status;
+    },
+    onEvent: handleRealtimeEvent,
+  });
+
+  if (typeof window !== 'undefined') {
+    detachNetworkListeners?.();
+    const handleOnline = () => {
+      if (typeof localStorage !== 'undefined' && localStorage.getItem('token')) {
+        socketClient.connect();
+      }
+    };
+    const handleOffline = () => {
+      connectionStatus.value = 'offline';
+    };
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    detachNetworkListeners = () => {
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+    };
+  }
+
+  const connectRealtime = () => {
+    socketClient.connect();
+  };
+
+  const disconnectRealtime = () => {
+    socketClient.disconnect();
+  };
+
+  // =========================================================================
+  // Data Fetching Actions
+  // =========================================================================
+
+  const fetchChats = async (lens: ChatLens, force = false): Promise<ChatListItem[]> => {
+    if (!force && chatsLoadedByLens.value[lens]) {
+      return chatsByLens.value[lens];
+    }
+
+    isLoadingChatsByLens.value[lens] = true;
+    try {
+      const dtos = await chatService.listChats(lens);
+      const nextDirectMap = { ...directContactIdByChatId.value };
+      const mapped = dtos.map((dto) => {
+        if (dto.otherUserId) {
+          nextDirectMap[toKey(dto.id)] = String(dto.otherUserId);
+        }
+        return mapChatListItem(dto);
+      });
+      directContactIdByChatId.value = nextDirectMap;
+      chatsByLens.value[lens] = mapped;
+      chatsLoadedByLens.value[lens] = true;
+      return mapped;
+    } catch {
+      return chatsByLens.value[lens];
+    } finally {
+      isLoadingChatsByLens.value[lens] = false;
+    }
+  };
+
+  const fetchAllLensChats = async (force = false): Promise<void> => {
+    await Promise.all(ALL_LENSES.map((lens) => fetchChats(lens, force)));
+  };
+
+  const fetchContacts = async (lens: ChatLens, q?: string): Promise<ChatContact[]> => {
+    try {
+      const dtos = await chatService.listContacts(lens, q, 50);
+      const mapped = dtos.map(mapContactDto);
+      contactsByLens.value[lens] = mapped;
+      return mapped;
+    } catch {
+      return contactsByLens.value[lens];
+    }
+  };
+
+  const setActiveViewingChat = (lens: ChatLens | null, chatId: ChatEntityId | null) => {
+    activeViewingLens.value = lens;
+    activeViewingChatKey.value = chatId !== null ? toKey(chatId) : null;
+  };
+
+  const openChat = async (
+    lens: ChatLens,
+    chatId: ChatEntityId
+  ): Promise<boolean> => {
+    const numId = parseNumericId(chatId);
+    if (numId === null) return false;
+
+    const key = toKey(numId);
+    isLoadingActiveChat.value = true;
+
+    try {
+      const [detail, messageDtos] = await Promise.all([
+        chatService.getChatDetails(numId),
+        chatService.getMessages(numId, { size: 60 }),
+      ]);
+
+      applyChatDetail(detail);
+      messagesByChatId.value = {
+        ...messagesByChatId.value,
+        [key]: messageDtos.map(mapMessageDto),
+      };
+
+      const chat = getChatById(lens, numId);
+      if (chat && chat.unread > 0) {
+        chat.unread = 0;
+        void chatService.markRead(numId).catch(() => {});
+      }
+
+      return detail.chat.lens === lens;
+    } catch {
+      return false;
+    } finally {
+      isLoadingActiveChat.value = false;
+    }
+  };
+
+  // =========================================================================
+  // Getters
+  // =========================================================================
 
   const getChats = (lens: ChatLens): ChatListItem[] => chatsByLens.value[lens];
 
@@ -804,31 +1108,73 @@ export const useChatStore = defineStore('chat', () => {
     );
   };
 
+  // =========================================================================
+  // Mutations & Real-Time Actions
+  // =========================================================================
+
+  const sendTyping = (chatId: ChatEntityId, isTyping: boolean) => {
+    const numId = parseNumericId(chatId);
+    if (numId === null) return;
+    socketClient.sendFrame({
+      type: isTyping ? 'TYPING_START' : 'TYPING_STOP',
+      chatId: numId,
+    });
+  };
+
   const markChatAsRead = (lens: ChatLens, chatId: ChatEntityId) => {
     const target = getChatById(lens, chatId);
     if (target && sanitizeUnreadCount(target.unread) > 0) {
       target.unread = 0;
     }
+    const numId = parseNumericId(chatId);
+    if (numId !== null) {
+      if (!socketClient.sendFrame({ type: 'MARK_READ', chatId: numId })) {
+        void chatService.markRead(numId).catch(() => {});
+      }
+    }
   };
 
-  const togglePin = (lens: ChatLens, chatId: ChatEntityId) => {
+  const togglePin = async (lens: ChatLens, chatId: ChatEntityId) => {
     const target = getChatById(lens, chatId);
-    if (target) target.isPinned = !target.isPinned;
+    if (!target) return;
+    const nextPinned = !target.isPinned;
+    target.isPinned = nextPinned;
+    try {
+      await chatService.updateSettings(chatId, { isPinned: nextPinned });
+    } catch {
+      target.isPinned = !nextPinned;
+    }
   };
 
-  const toggleMute = (lens: ChatLens, chatId: ChatEntityId) => {
+  const toggleMute = async (lens: ChatLens, chatId: ChatEntityId) => {
     const target = getChatById(lens, chatId);
-    if (target) target.isMuted = !target.isMuted;
+    if (!target) return;
+    await setMuted(lens, chatId, !target.isMuted);
   };
 
-  const setMuted = (lens: ChatLens, chatId: ChatEntityId, muted: boolean) => {
+  const setMuted = async (lens: ChatLens, chatId: ChatEntityId, muted: boolean) => {
     const target = getChatById(lens, chatId);
-    if (target) target.isMuted = muted;
+    if (!target) return;
+    const prev = Boolean(target.isMuted);
+    target.isMuted = muted;
+    try {
+      await chatService.updateSettings(chatId, { isMuted: muted });
+    } catch {
+      target.isMuted = prev;
+    }
   };
 
-  const toggleRead = (lens: ChatLens, chatId: ChatEntityId) => {
+  const toggleRead = async (lens: ChatLens, chatId: ChatEntityId) => {
     const target = getChatById(lens, chatId);
-    if (target) target.unread = sanitizeUnreadCount(target.unread) > 0 ? 0 : 1;
+    if (!target) return;
+    const nextUnread = sanitizeUnreadCount(target.unread) === 0;
+    const prevUnread = target.unread;
+    target.unread = nextUnread ? 1 : 0;
+    try {
+      await chatService.updateSettings(chatId, { unread: nextUnread });
+    } catch {
+      target.unread = prevUnread;
+    }
   };
 
   const endActiveCall = () => {
@@ -836,12 +1182,14 @@ export const useChatStore = defineStore('chat', () => {
     stopCallTimer();
   };
 
-  const toggleBlock = (lens: ChatLens, chatId: ChatEntityId) => {
+  const toggleBlock = async (lens: ChatLens, chatId: ChatEntityId) => {
     const chat = getChatById(lens, chatId);
     if (!chat || chat.isGroup) return;
 
     const key = toKey(chatId);
-    const nextBlocked = !blockedChatIds.value[key];
+    const prevBlocked = Boolean(blockedChatIds.value[key]);
+    const nextBlocked = !prevBlocked;
+
     blockedChatIds.value = {
       ...blockedChatIds.value,
       [key]: nextBlocked,
@@ -849,6 +1197,19 @@ export const useChatStore = defineStore('chat', () => {
 
     if (nextBlocked && activeCall.value?.chatKey === key) {
       endActiveCall();
+    }
+
+    try {
+      if (nextBlocked) {
+        await chatService.blockUser(chatId);
+      } else {
+        await chatService.unblockUser(chatId);
+      }
+    } catch {
+      blockedChatIds.value = {
+        ...blockedChatIds.value,
+        [key]: prevBlocked,
+      };
     }
   };
 
@@ -871,278 +1232,107 @@ export const useChatStore = defineStore('chat', () => {
     startCallTimer(startedAt);
   };
 
-  const createChat = (lens: ChatLens, payload: CreateChatPayload): ChatEntityId => {
-    const trimmedInitial = payload.initialMessage?.trim() || '';
+  const createChat = async (
+    lens: ChatLens,
+    payload: CreateChatPayload
+  ): Promise<ChatEntityId | null> => {
+    const trimmedInitial = payload.initialMessage?.trim() || undefined;
 
     if (payload.mode === 'direct') {
-      const existingMap = getExistingDirectChatMap(lens);
-      const cleanUsername = payload.contact.username.trim().replace(/^@+/, '').toLowerCase();
-      const existingId =
-        existingMap[toKey(payload.contact.id)] ??
-        (cleanUsername ? existingMap[cleanUsername] : undefined);
-      if (existingId !== undefined) {
-        if (trimmedInitial) {
-          sendMessage(lens, existingId, { type: 'text', text: trimmedInitial });
-        }
-        return existingId;
-      }
+      const targetUserId = parseNumericId(payload.contact.id);
+      if (targetUserId === null) return null;
+
+      const detail = await chatService.createDirectChat({
+        lens,
+        targetUserId,
+        initialMessage: trimmedInitial,
+      });
+      const mapped = applyChatDetail(detail);
+      upsertChatInLens(lens, mapped, true);
+      return mapped.id;
     }
 
-    const newId = ++nextChatNumericId;
-    const key = toKey(newId);
-    const createdAt = Date.now();
-
-    const initialMsgList: ChatMessage[] = trimmedInitial
-      ? [
-          {
-            id: nextMessageId(),
-            text: trimmedInitial,
-            isMine: true,
-            senderId: currentUserId.value,
-            timestamp: new Date(createdAt),
-            status: 'sent',
-            type: 'text',
-          },
-        ]
-      : [];
-
-    messagesByChatId.value = {
-      ...messagesByChatId.value,
-      [key]: initialMsgList,
-    };
-
-    if (payload.mode === 'direct') {
-      const safeAvatar = sanitizeSafeUrl(payload.contact.avatarUrl, {
-        allowBlob: true,
-        allowRelative: true,
-      });
-
-      const newItem: ChatListItem = {
-        id: newId,
-        name: payload.contact.name.trim() || 'User',
-        message: trimmedInitial || 'Start the conversation...',
-        lastMessageAt: createdAt,
-        unread: 0,
-        avatarUrl: safeAvatar,
-        status: payload.contact.status ?? 'offline',
-        isLastMessageMine: Boolean(trimmedInitial),
-        deliveryStatus: trimmedInitial ? 'sent' : undefined,
-      };
-
-      profilesByChatId.value = {
-        ...profilesByChatId.value,
-        [key]: {
-          username: payload.contact.username.trim().replace(/^@+/, ''),
-          role: payload.contact.role,
-        },
-      };
-
-      directContactIdByChatId.value = {
-        ...directContactIdByChatId.value,
-        [key]: toKey(payload.contact.id),
-      };
-
-      chatsByLens.value[lens] = [newItem, ...chatsByLens.value[lens]];
-    } else {
-      const groupAvatarUrl = payload.avatarFile
-        ? registerGroupAvatarUrl(key, payload.avatarFile)
-        : null;
-
-      const cleanName = payload.name.trim() || 'New Group';
-      const seenMemberIds = new Set<string>([currentUserId.value]);
-      const dedupedMembers = payload.members.filter((m) => {
-        const id = toKey(m.id);
-        if (!id || seenMemberIds.has(id)) return false;
-        seenMemberIds.add(id);
-        return true;
-      });
-
-      const onlineCount =
-        dedupedMembers.filter((m) => m.status === 'online').length + 1;
-
-      groupsById.value = {
-        ...groupsById.value,
-        [key]: {
-          id: key,
-          name: cleanName,
-          avatarUrl: groupAvatarUrl,
-          membersCount: dedupedMembers.length + 1,
-          onlineCount,
-          typingUsers: [],
-          members: dedupedMembers.map((m) => ({
-            id: toKey(m.id),
-            name: m.name,
-            avatarUrl: sanitizeSafeUrl(m.avatarUrl, { allowBlob: true, allowRelative: true }),
-          })),
-        },
-      };
-
-      profilesByChatId.value = {
-        ...profilesByChatId.value,
-        [key]: {
-          description: `Group created in ${lens} workspace.`,
-          createdAt: 'Today',
-          adminIds: [currentUserId.value],
-        },
-      };
-
-      const newItem: ChatListItem = {
-        id: newId,
-        name: cleanName,
-        message:
-          trimmedInitial ||
-          `Group created with ${dedupedMembers.length} ${dedupedMembers.length === 1 ? 'member' : 'members'}`,
-        lastMessageAt: createdAt,
-        unread: 0,
-        avatarUrl: groupAvatarUrl,
-        isGroup: true,
-        isLastMessageMine: Boolean(trimmedInitial),
-        deliveryStatus: trimmedInitial ? 'sent' : undefined,
-      };
-
-      chatsByLens.value[lens] = [newItem, ...chatsByLens.value[lens]];
+    let uploadedAvatarUrl: string | null = null;
+    if (payload.avatarFile) {
+      const asset = await mediaService.upload(payload.avatarFile);
+      uploadedAvatarUrl = asset.url;
     }
 
-    return newId;
+    const memberIds = payload.members
+      .map((m) => parseNumericId(m.id))
+      .filter((id): id is number => id !== null);
+
+    const detail = await chatService.createGroupChat({
+      lens,
+      name: payload.name.trim() || 'New Group',
+      description: `Group created in ${lens} workspace.`,
+      avatarUrl: uploadedAvatarUrl,
+      memberIds,
+      initialMessage: trimmedInitial,
+    });
+    const mapped = applyChatDetail(detail);
+    upsertChatInLens(lens, mapped, true);
+    return mapped.id;
   };
 
-  const openOrCreateDirectChat = (
+  const openOrCreateDirectChat = async (
     lens: ChatLens,
     member: { id: ChatEntityId; name: string; avatarUrl?: string | null }
-  ): ChatEntityId => {
-    const memberKey = toKey(member.id);
-    const existingMap = getExistingDirectChatMap(lens);
-    const existingId = existingMap[memberKey];
+  ): Promise<ChatEntityId | null> => {
+    const targetUserId = parseNumericId(member.id);
+    if (targetUserId === null) return null;
 
+    const existingMap = getExistingDirectChatMap(lens);
+    const existingId = existingMap[String(targetUserId)];
     if (existingId !== undefined) {
       return existingId;
     }
 
-    const knownContact = contactsByLens.value[lens].find((c) => toKey(c.id) === memberKey);
     return createChat(lens, {
       mode: 'direct',
-      contact: knownContact ?? {
-        id: member.id,
+      contact: {
+        id: targetUserId,
         name: member.name,
-        username: slugifyUsername(member.name) || memberKey,
+        username: '',
         avatarUrl: member.avatarUrl ?? null,
-        status: 'offline',
       },
     });
   };
 
-  const addMemberToGroup = (chatId: ChatEntityId, contact: ChatContact) => {
-    const key = toKey(chatId);
-    const contactKey = toKey(contact.id);
-    if (!contactKey || contactKey === currentUserId.value) return;
-
-    const currentAdmins = profilesByChatId.value[key]?.adminIds ?? [];
-    if (!currentAdmins.includes(currentUserId.value)) return;
-
-    const currentGroup = groupsById.value[key];
-    if (!currentGroup) return;
-
-    const existingMembers = currentGroup.members ?? [];
-    if (existingMembers.some((m) => toKey(m.id) === contactKey)) return;
-
-    groupsById.value = {
-      ...groupsById.value,
-      [key]: {
-        ...currentGroup,
-        membersCount: (currentGroup.membersCount ?? existingMembers.length + 1) + 1,
-        onlineCount:
-          (currentGroup.onlineCount ?? 0) + (contact.status === 'online' ? 1 : 0),
-        members: [
-          ...existingMembers,
-          {
-            id: contactKey,
-            name: contact.name,
-            avatarUrl: sanitizeSafeUrl(contact.avatarUrl, {
-              allowBlob: true,
-              allowRelative: true,
-            }),
-          },
-        ],
-      },
-    };
+  const addMemberToGroup = async (chatId: ChatEntityId, contact: ChatContact) => {
+    const userId = parseNumericId(contact.id);
+    if (userId === null) return;
+    const detail = await chatService.addGroupMember(chatId, userId);
+    applyChatDetail(detail);
   };
 
-  const toggleGroupAdmin = (chatId: ChatEntityId, memberId: string) => {
-    const key = toKey(chatId);
-    if (!memberId || memberId === currentUserId.value) return;
-
-    const currentGroup = groupsById.value[key];
-    if (!currentGroup?.members?.some((m) => toKey(m.id) === memberId)) return;
-
-    const currentProfile = profilesByChatId.value[key] ?? {};
-    const currentAdmins = currentProfile.adminIds ?? [];
-    if (!currentAdmins.includes(currentUserId.value)) return;
-
-    const isAlreadyAdmin = currentAdmins.includes(memberId);
-    const nextAdmins = isAlreadyAdmin
-      ? currentAdmins.filter((id) => id !== memberId)
-      : [...currentAdmins, memberId];
-
-    profilesByChatId.value = {
-      ...profilesByChatId.value,
-      [key]: {
-        ...currentProfile,
-        adminIds: nextAdmins,
-      },
-    };
+  const toggleGroupAdmin = async (chatId: ChatEntityId, memberId: string) => {
+    const userId = parseNumericId(memberId);
+    if (userId === null) return;
+    const detail = await chatService.toggleGroupAdmin(chatId, userId);
+    applyChatDetail(detail);
   };
 
-  const removeMemberFromGroup = (
-    lens: ChatLens,
+  const removeMemberFromGroup = async (
+    _lens: ChatLens,
     chatId: ChatEntityId,
     memberId: string
   ) => {
-    const key = toKey(chatId);
-    if (!memberId || memberId === currentUserId.value) return;
-
-    const currentProfile = profilesByChatId.value[key] ?? {};
-    const currentAdmins = currentProfile.adminIds ?? [];
-    if (!currentAdmins.includes(currentUserId.value)) return;
-
-    const currentGroup = groupsById.value[key];
-    if (!currentGroup) return;
-
-    const existingMembers = currentGroup.members ?? [];
-    if (!existingMembers.some((m) => toKey(m.id) === memberId)) return;
-
-    const contactMatch = contactsByLens.value[lens].find((c) => toKey(c.id) === memberId);
-    const wasOnline = contactMatch?.status === 'online';
-    const currentCount = currentGroup.membersCount ?? existingMembers.length + 1;
-
-    groupsById.value = {
-      ...groupsById.value,
-      [key]: {
-        ...currentGroup,
-        membersCount: Math.max(1, currentCount - 1),
-        onlineCount: Math.max(1, (currentGroup.onlineCount ?? 1) - (wasOnline ? 1 : 0)),
-        members: existingMembers.filter((m) => toKey(m.id) !== memberId),
-      },
-    };
-
-    if (currentAdmins.includes(memberId)) {
-      profilesByChatId.value = {
-        ...profilesByChatId.value,
-        [key]: {
-          ...currentProfile,
-          adminIds: currentAdmins.filter((id) => id !== memberId),
-        },
-      };
-    }
+    const userId = parseNumericId(memberId);
+    if (userId === null) return;
+    const detail = await chatService.removeGroupMember(chatId, userId);
+    applyChatDetail(detail);
   };
 
-  const leaveGroup = (lens: ChatLens, chatId: ChatEntityId) => {
+  const leaveGroup = async (lens: ChatLens, chatId: ChatEntityId) => {
     const key = toKey(chatId);
+    await chatService.leaveGroup(chatId);
+
     if (activeCall.value?.chatKey === key) {
       endActiveCall();
     }
 
     revokeMessageBlobUrls(key);
-    revokeGroupAvatarUrl(key);
     clearDraft(chatId);
 
     chatsByLens.value[lens] = chatsByLens.value[lens].filter((c) => toKey(c.id) !== key);
@@ -1185,33 +1375,35 @@ export const useChatStore = defineStore('chat', () => {
     ];
   };
 
-  const sendMessage = (
+  const sendMessage = async (
     lens: ChatLens,
     chatId: ChatEntityId,
     payload: ChatSendPayload,
     meta: { replyToId?: ChatEntityId } = {}
-  ): ChatMessage | null => {
+  ): Promise<ChatMessage | null> => {
     const chat = getChatById(lens, chatId);
     if (!chat) return null;
     if (!chat.isGroup && isChatBlocked(chatId)) return null;
 
     const key = toKey(chatId);
     const sentAt = Date.now();
-    const id = nextMessageId();
+    const tempId = `temp-${sentAt}-${++tempMsgSeq}`;
 
-    let createdMsg: ChatMessage;
+    let optimisticMsg: ChatMessage;
 
     if (payload.type === 'text') {
       const trimmed = payload.text.trim();
       if (!trimmed) return null;
 
-      createdMsg = {
-        id,
+      optimisticMsg = {
+        id: tempId,
         text: trimmed,
         isMine: true,
         senderId: currentUserId.value,
+        senderName: currentUserName.value,
+        senderAvatar: currentUserAvatarUrl.value,
         timestamp: new Date(sentAt),
-        status: 'sent',
+        status: 'sending',
         type: 'text',
         replyToId: meta.replyToId,
       };
@@ -1219,13 +1411,15 @@ export const useChatStore = defineStore('chat', () => {
       const audioUrl = registerMessageBlobUrl(key, payload.file);
       if (!audioUrl) return null;
 
-      createdMsg = {
-        id,
+      optimisticMsg = {
+        id: tempId,
         text: '',
         isMine: true,
         senderId: currentUserId.value,
+        senderName: currentUserName.value,
+        senderAvatar: currentUserAvatarUrl.value,
         timestamp: new Date(sentAt),
-        status: 'sent',
+        status: 'sending',
         type: 'audio',
         attachment: audioUrl,
         duration: payload.duration,
@@ -1237,7 +1431,7 @@ export const useChatStore = defineStore('chat', () => {
 
       const mappedAttachments: ChatMessageAttachment[] = payload.files
         .map((item, idx) => ({
-          id: `${id}-att-${idx}`,
+          id: `${tempId}-att-${idx}`,
           url: registerMessageBlobUrl(key, item.file),
           kind: item.kind,
           fileName: item.file.name,
@@ -1250,13 +1444,15 @@ export const useChatStore = defineStore('chat', () => {
 
       const single = mappedAttachments.length === 1 ? mappedAttachments[0] : undefined;
 
-      createdMsg = {
-        id,
+      optimisticMsg = {
+        id: tempId,
         text: payload.text?.trim() ?? '',
         isMine: true,
         senderId: currentUserId.value,
+        senderName: currentUserName.value,
+        senderAvatar: currentUserAvatarUrl.value,
         timestamp: new Date(sentAt),
-        status: 'sent',
+        status: 'sending',
         type: single ? single.kind : 'attachments',
         attachment: single?.url,
         fileName: single?.fileName,
@@ -1269,21 +1465,112 @@ export const useChatStore = defineStore('chat', () => {
     const currentList = messagesByChatId.value[key] ?? [];
     messagesByChatId.value = {
       ...messagesByChatId.value,
-      [key]: [...currentList, createdMsg],
+      [key]: [...currentList, optimisticMsg],
     };
 
-    const preview = resolveMessagePreview(createdMsg);
+    const preview = resolveMessagePreview(optimisticMsg);
     bumpChatToTop(lens, chatId, {
       message: preview.message,
       lastMessageKind: preview.kind,
       lastMessageSenderName: null,
       lastMessageAt: sentAt,
       isLastMessageMine: true,
-      deliveryStatus: 'sent',
+      deliveryStatus: 'sending',
       unread: 0,
     });
 
-    return createdMsg;
+    try {
+      const replyToNum = parseNumericId(meta.replyToId);
+      let apiPayload: SendMessageApiPayload;
+
+      if (payload.type === 'text') {
+        apiPayload = {
+          type: 'text',
+          text: payload.text.trim(),
+          replyToId: replyToNum,
+        };
+      } else if (payload.type === 'audio') {
+        const ext = resolveAudioExtension(payload.file.type || 'audio/webm');
+        const asset = await mediaService.upload(payload.file, `voice-${sentAt}.${ext}`);
+        apiPayload = {
+          type: 'audio',
+          replyToId: replyToNum,
+          duration: payload.duration,
+          waveform: payload.waveform,
+          attachments: [
+            {
+              mediaAssetId: asset.id,
+              url: asset.url,
+              kind: 'audio',
+              fileName: asset.fileName,
+              fileSize: asset.fileSize,
+              mimeType: asset.mimeType,
+            },
+          ],
+        };
+      } else {
+        const uploaded = await Promise.all(
+          payload.files.map(async (item) => {
+            const asset = await mediaService.upload(item.file);
+            return {
+              mediaAssetId: asset.id,
+              url: asset.url,
+              kind: item.kind,
+              fileName: asset.fileName,
+              fileSize: asset.fileSize,
+              mimeType: asset.mimeType,
+            };
+          })
+        );
+        const first = uploaded.length === 1 ? uploaded[0] : undefined;
+        apiPayload = {
+          type: first ? first.kind : 'attachments',
+          text: payload.text?.trim() || undefined,
+          replyToId: replyToNum,
+          attachments: uploaded,
+        };
+      }
+
+      const savedDto = await chatService.sendMessage(chatId, apiPayload);
+      const savedMsg = mapMessageDto(savedDto);
+      revokeSingleMessageBlobUrls(key, optimisticMsg);
+
+      const latestList = messagesByChatId.value[key] ?? [];
+      const alreadyAddedViaWs = latestList.some((m) => toKey(m.id) === toKey(savedMsg.id));
+
+      messagesByChatId.value = {
+        ...messagesByChatId.value,
+        [key]: alreadyAddedViaWs
+          ? latestList.filter((m) => toKey(m.id) !== tempId)
+          : latestList.map((m) => (toKey(m.id) === tempId ? savedMsg : m)),
+      };
+
+      const savedPreview = resolveMessagePreview(savedMsg);
+      bumpChatToTop(lens, chatId, {
+        message: savedPreview.message,
+        lastMessageKind: savedPreview.kind,
+        lastMessageAt: savedMsg.timestamp,
+        isLastMessageMine: true,
+        deliveryStatus: savedMsg.status,
+        unread: 0,
+      });
+
+      return savedMsg;
+    } catch {
+      failedAttemptsByTempId.set(tempId, { lens, chatId, payload, meta });
+      const latestList = messagesByChatId.value[key] ?? [];
+      messagesByChatId.value = {
+        ...messagesByChatId.value,
+        [key]: latestList.map((m) =>
+          toKey(m.id) === tempId ? { ...m, status: 'failed' as const } : m
+        ),
+      };
+      const targetChat = getChatById(lens, chatId);
+      if (targetChat) {
+        targetChat.deliveryStatus = 'failed';
+      }
+      return null;
+    }
   };
 
   const receiveIncomingMessage = (
@@ -1324,7 +1611,7 @@ export const useChatStore = defineStore('chat', () => {
     });
   };
 
-  const editMessage = (
+  const editMessage = async (
     lens: ChatLens,
     chatId: ChatEntityId,
     payload: ChatEditPayload
@@ -1334,10 +1621,10 @@ export const useChatStore = defineStore('chat', () => {
 
     const key = toKey(chatId);
     const targetId = toKey(payload.messageId);
-    const list = messagesByChatId.value[key] ?? [];
-    let updatedMessage: ChatMessage | null = null;
+    const prevList = messagesByChatId.value[key] ?? [];
 
-    const nextList = list.map((m) => {
+    let updatedMessage: ChatMessage | null = null;
+    const nextList = prevList.map((m) => {
       if (toKey(m.id) !== targetId) return m;
       if (!m.isMine || m.isDeleted || m.type !== 'text') return m;
       updatedMessage = { ...m, text: trimmed, isEdited: true };
@@ -1346,10 +1633,7 @@ export const useChatStore = defineStore('chat', () => {
 
     if (!updatedMessage) return;
 
-    messagesByChatId.value = {
-      ...messagesByChatId.value,
-      [key]: nextList,
-    };
+    messagesByChatId.value = { ...messagesByChatId.value, [key]: nextList };
 
     const lastMsg = nextList[nextList.length - 1];
     const chat = getChatById(lens, chatId);
@@ -1358,22 +1642,35 @@ export const useChatStore = defineStore('chat', () => {
       chat.message = preview.message;
       chat.lastMessageKind = preview.kind;
     }
+
+    try {
+      const serverDto = await chatService.editMessage(chatId, payload.messageId, trimmed);
+      const mapped = mapMessageDto(serverDto);
+      messagesByChatId.value = {
+        ...messagesByChatId.value,
+        [key]: (messagesByChatId.value[key] ?? []).map((m) =>
+          toKey(m.id) === targetId ? mapped : m
+        ),
+      };
+    } catch {
+      messagesByChatId.value = { ...messagesByChatId.value, [key]: prevList };
+    }
   };
 
-  const deleteMessage = (
+  const deleteMessage = async (
     lens: ChatLens,
     chatId: ChatEntityId,
     deleted: ChatMessage
   ) => {
     const key = toKey(chatId);
     const targetId = toKey(deleted.id);
-    const list = messagesByChatId.value[key] ?? [];
-    const target = list.find((m) => toKey(m.id) === targetId);
+    const prevList = messagesByChatId.value[key] ?? [];
+    const target = prevList.find((m) => toKey(m.id) === targetId);
     if (!target || !target.isMine || target.isDeleted) return;
 
     revokeSingleMessageBlobUrls(key, target);
 
-    const nextList = list.map((m) =>
+    const nextList = prevList.map((m) =>
       toKey(m.id) === targetId
         ? {
             ...m,
@@ -1385,10 +1682,7 @@ export const useChatStore = defineStore('chat', () => {
         : m
     );
 
-    messagesByChatId.value = {
-      ...messagesByChatId.value,
-      [key]: nextList,
-    };
+    messagesByChatId.value = { ...messagesByChatId.value, [key]: nextList };
 
     const lastMsg = nextList[nextList.length - 1];
     const chat = getChatById(lens, chatId);
@@ -1396,9 +1690,17 @@ export const useChatStore = defineStore('chat', () => {
       chat.message = 'This message was deleted';
       chat.lastMessageKind = 'text';
     }
+
+    if (parseNumericId(deleted.id) === null) return;
+
+    try {
+      await chatService.deleteMessage(chatId, deleted.id);
+    } catch {
+      messagesByChatId.value = { ...messagesByChatId.value, [key]: prevList };
+    }
   };
 
-  const reactToMessage = (
+  const reactToMessage = async (
     chatId: ChatEntityId,
     messageId: ChatEntityId,
     emoji: string
@@ -1409,10 +1711,10 @@ export const useChatStore = defineStore('chat', () => {
     const key = toKey(chatId);
     const targetId = toKey(messageId);
     const userId = currentUserId.value;
-    const list = messagesByChatId.value[key] ?? [];
+    const prevList = messagesByChatId.value[key] ?? [];
     let changed = false;
 
-    const nextList = list.map((msg) => {
+    const nextList = prevList.map((msg) => {
       if (toKey(msg.id) !== targetId) return msg;
       if (msg.isDeleted || msg.status === 'sending' || msg.status === 'failed') return msg;
 
@@ -1452,46 +1754,48 @@ export const useChatStore = defineStore('chat', () => {
     });
 
     if (!changed) return;
+    messagesByChatId.value = { ...messagesByChatId.value, [key]: nextList };
 
-    messagesByChatId.value = {
-      ...messagesByChatId.value,
-      [key]: nextList,
-    };
+    try {
+      const serverReactions = await chatService.toggleReaction(chatId, messageId, cleanEmoji);
+      const normalized: Record<string, ChatEntityId[]> = Object.fromEntries(
+        Object.entries(serverReactions).map(([k, ids]) => [k, ids.map((id) => String(id))])
+      );
+      messagesByChatId.value = {
+        ...messagesByChatId.value,
+        [key]: (messagesByChatId.value[key] ?? []).map((m) =>
+          toKey(m.id) === targetId ? { ...m, reactions: normalized } : m
+        ),
+      };
+    } catch {
+      messagesByChatId.value = { ...messagesByChatId.value, [key]: prevList };
+    }
   };
 
-  const retryMessage = (
+  const retryMessage = async (
     lens: ChatLens,
     chatId: ChatEntityId,
     retried: ChatMessage
   ) => {
     const key = toKey(chatId);
     const targetId = toKey(retried.id);
-    const list = messagesByChatId.value[key] ?? [];
-    let changed = false;
+    const attempt = failedAttemptsByTempId.get(targetId);
+    if (!attempt) return;
 
-    const nextList = list.map((m) => {
-      if (toKey(m.id) !== targetId) return m;
-      if (!m.isMine || m.status !== 'failed') return m;
-      changed = true;
-      return { ...m, status: 'sent' as const };
-    });
-
-    if (!changed) return;
+    failedAttemptsByTempId.delete(targetId);
+    revokeSingleMessageBlobUrls(key, retried);
 
     messagesByChatId.value = {
       ...messagesByChatId.value,
-      [key]: nextList,
+      [key]: (messagesByChatId.value[key] ?? []).filter((m) => toKey(m.id) !== targetId),
     };
 
-    const lastMsg = nextList[nextList.length - 1];
-    const chat = getChatById(lens, chatId);
-    if (chat && lastMsg && toKey(lastMsg.id) === targetId) {
-      chat.deliveryStatus = 'sent';
-    }
+    await sendMessage(lens, chatId, attempt.payload, attempt.meta);
   };
 
-  const clearChat = (lens: ChatLens, chatId: ChatEntityId) => {
+  const clearChat = async (lens: ChatLens, chatId: ChatEntityId) => {
     const key = toKey(chatId);
+    await chatService.clearChat(chatId);
     revokeMessageBlobUrls(key);
 
     messagesByChatId.value = {
@@ -1509,120 +1813,65 @@ export const useChatStore = defineStore('chat', () => {
     }
   };
 
-  const openOrCreateFromSocialChat = (socialChat: SocialChatBridgeInput): ChatEntityId => {
+  const openOrCreateFromSocialChat = async (
+    socialChat: SocialChatBridgeInput
+  ): Promise<ChatEntityId | null> => {
+    const existingById = getChatById('SOCIAL', socialChat.id);
+    if (existingById) {
+      existingById.unread = 0;
+      return existingById.id;
+    }
+
     const normalizedName = socialChat.name.trim().toLowerCase();
     const isGroupTarget = Boolean(socialChat.isGroup);
-    const existing = chatsByLens.value.SOCIAL.find(
+    const existingByName = chatsByLens.value.SOCIAL.find(
       (c) =>
         Boolean(c.isGroup) === isGroupTarget &&
         c.name.trim().toLowerCase() === normalizedName
     );
-
-    if (existing) {
-      existing.unread = 0;
-      return existing.id;
+    if (existingByName) {
+      existingByName.unread = 0;
+      return existingByName.id;
     }
 
-    const createdAt = socialChat.timestamp
-      ? new Date(socialChat.timestamp).getTime()
-      : Date.now();
-    const safeTime = Number.isNaN(createdAt) ? Date.now() : createdAt;
-
-    if (isGroupTarget) {
-      return createChat('SOCIAL', {
-        mode: 'group',
+    if (!isGroupTarget) {
+      return openOrCreateDirectChat('SOCIAL', {
+        id: socialChat.id,
         name: socialChat.name,
-        members: [],
-        initialMessage: socialChat.message?.trim() || undefined,
-        avatarFile: undefined,
+        avatarUrl: socialChat.avatar ?? null,
       });
     }
 
-    const newId = ++nextChatNumericId;
-    const key = toKey(newId);
-    const knownContact = contactsByLens.value.SOCIAL.find(
-      (c) => c.name.trim().toLowerCase() === normalizedName
-    );
-    const username =
-      knownContact?.username || slugifyUsername(socialChat.name) || `social.${socialChat.id}`;
-
-    const trimmedMsg = socialChat.message?.trim() || '';
-    const previewKind: ChatMessagePreviewKind =
-      socialChat.messageType === 'image' ||
-      socialChat.messageType === 'audio' ||
-      socialChat.messageType === 'file'
-        ? socialChat.messageType
-        : 'text';
-
-    const previewText =
-      trimmedMsg ||
-      (previewKind === 'image'
-        ? 'Photo'
-        : previewKind === 'audio'
-          ? 'Voice message'
-          : previewKind === 'file'
-            ? 'File attachment'
-            : 'Start the conversation...');
-
-    chatsByLens.value.SOCIAL = [
-      {
-        id: newId,
-        name: socialChat.name.trim() || 'User',
-        message: previewText,
-        lastMessageKind: previewKind,
-        lastMessageAt: safeTime,
-        unread: 0,
-        avatarUrl: sanitizeSafeUrl(socialChat.avatar, {
-          allowBlob: true,
-          allowRelative: true,
-        }),
-        status: socialChat.active ? 'online' : 'offline',
-      },
-      ...chatsByLens.value.SOCIAL,
-    ];
-
-    profilesByChatId.value = {
-      ...profilesByChatId.value,
-      [key]: {
-        username,
-        location: 'Cluj-Napoca, Romania',
-      },
-    };
-
-    directContactIdByChatId.value = {
-      ...directContactIdByChatId.value,
-      [key]: knownContact ? toKey(knownContact.id) : `social-${socialChat.id}`,
-    };
-
-    messagesByChatId.value = {
-      ...messagesByChatId.value,
-      [key]: trimmedMsg
-        ? [
-            {
-              id: nextMessageId(),
-              text: trimmedMsg,
-              isMine: false,
-              timestamp: new Date(safeTime),
-              status: 'read',
-              type: 'text',
-            },
-          ]
-        : [],
-    };
-
-    return newId;
+    return null;
   };
 
   const cleanupResources = () => {
     endActiveCall();
-    detachNetworkListeners?.();
-    detachNetworkListeners = null;
+    disconnectRealtime();
+    clearAllTypingTimers();
+    failedAttemptsByTempId.clear();
+
     for (const key of Array.from(messageBlobUrlsByChat.keys())) {
       revokeMessageBlobUrls(key);
     }
-    for (const key of Array.from(groupAvatarUrlByChat.keys())) {
-      revokeGroupAvatarUrl(key);
-    }
+
+    currentUserId.value = '';
+    currentUserName.value = '';
+    currentUsername.value = '';
+    currentUserAvatarUrl.value = null;
+
+    contactsByLens.value = createEmptyLensRecord();
+    chatsByLens.value = createEmptyLensRecord();
+    chatsLoadedByLens.value = { PRO: false, SOCIAL: false, DATE: false };
+    isLoadingChatsByLens.value = { PRO: false, SOCIAL: false, DATE: false };
+    isLoadingActiveChat.value = false;
+    profilesByChatId.value = {};
+    groupsById.value = {};
+    messagesByChatId.value = {};
+    directContactIdByChatId.value = {};
+    blockedChatIds.value = {};
+    activeViewingLens.value = null;
+    activeViewingChatKey.value = null;
   };
 
   return {
@@ -1633,12 +1882,24 @@ export const useChatStore = defineStore('chat', () => {
     connectionStatus,
     contactsByLens,
     chatsByLens,
+    chatsLoadedByLens,
+    isLoadingChatsByLens,
+    isLoadingActiveChat,
     profilesByChatId,
     groupsById,
     messagesByChatId,
     blockedChatIds,
     activeCall,
     activeCallDuration,
+
+    connectRealtime,
+    disconnectRealtime,
+    fetchChats,
+    fetchAllLensChats,
+    fetchContacts,
+    openChat,
+    setActiveViewingChat,
+    sendTyping,
 
     getChats,
     getContacts,

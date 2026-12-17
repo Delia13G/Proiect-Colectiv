@@ -98,6 +98,15 @@ watch(
   }
 );
 
+watch(
+  () => profileStore.lastLoadedAt,
+  () => {
+    if (!dirty.value.any) {
+      draft.value = profileStore.createDraftSnapshot();
+    }
+  }
+);
+
 const activeLensTheme = computed(() => getLensTheme(activeLens.value));
 const activeTabId = computed(
   () => `${lensSwitcherPrefix}-tab-${activeLens.value.toLowerCase()}`
@@ -505,6 +514,11 @@ onMounted(() => {
     window.addEventListener('beforeunload', handleBeforeUnload);
     window.addEventListener('keydown', handleGlobalKeyDown);
   }
+  void profileStore.fetchProfile().then((ok) => {
+    if (ok && !isUnmounted && !dirty.value.any) {
+      draft.value = profileStore.createDraftSnapshot();
+    }
+  });
 });
 
 onUnmounted(() => {

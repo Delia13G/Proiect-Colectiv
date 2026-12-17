@@ -19,9 +19,27 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 
 @ApplicationScoped
 public class ProfileService {
+
+    private static final int MAX_DATE_PROMPTS = 3;
+    private static final int MAX_PROFILE_PHOTOS = 6;
+
+    private static final Set<String> ALLOWED_PRO_AVAILABILITIES = Set.of(
+        "open-to-projects",
+        "open-to-internships",
+        "open-to-mentoring",
+        "focused"
+    );
+
+    private static final Set<String> ALLOWED_DATE_LOOKING_FOR = Set.of(
+        "relationship",
+        "casual",
+        "friends-first",
+        "figuring-it-out"
+    );
 
     @Inject
     AuthService authService;
@@ -136,7 +154,7 @@ public class ProfileService {
         List<Profile> profiles = Profile.list("user.id", userId);
         profiles.sort(Comparator.comparingInt(p -> p.profileType.ordinal()));
         return profiles.stream()
-            .map(p -> ProfileDto.from(p, getOrderedPhotos(p.id)))
+            .map(p -> toProfileDto(p, false))
             .toList();
     }
 
@@ -145,7 +163,7 @@ public class ProfileService {
         if (profile == null) {
             throw new NotFoundException("Profile not found for lens " + lensType + ".");
         }
-        return ProfileDto.from(profile, getOrderedPhotos(profile.id));
+        return toProfileDto(profile, false);
     }
 
     public ProfileDto getPublicProfile(Long requesterUserId, Long targetUserId, LensType lensType) {
@@ -156,7 +174,10 @@ public class ProfileService {
         if (lensType == LensType.DATE && profile.isPaused && !targetUserId.equals(requesterUserId)) {
             throw new NotFoundException("This dating profile is currently paused.");
         }
-        return ProfileDto.from(profile, getOrderedPhotos(profile.id));
+        boolean hideUniversity = lensType == LensType.DATE
+            && !profile.showUniversity
+            && !targetUserId.equals(requesterUserId);
+        return toProfileDto(profile, hideUniversity);
     }
 
     @Transactional
@@ -187,9 +208,49 @@ public class ProfileService {
         if (request.domain() != null) {
             profile.domain = blankToNull(request.domain());
         }
+        if (request.avatarOverrideUrl() != null) {
+            profile.avatarOverrideUrl = blankToNull(request.avatarOverrideUrl());
+        }
+
+        if (request.availability() != null) {
+            String normalizedAvailability = blankToNull(request.availability());
+            if (normalizedAvailability != null) {
+                normalizedAvailability = normalizedAvailability.toLowerCase(Locale.ROOT);
+                if (!ALLOWED_PRO_AVAILABILITIES.contains(normalizedAvailability)) {
+                    throw new BadRequestException(
+                        "Invalid availability value. Allowed: " + ALLOWED_PRO_AVAILABILITIES
+                    );
+                }
+            }
+            profile.availability = normalizedAvailability;
+            if (request.availableForInternship() == null) {
+                profile.availableForInternship = "open-to-internships".equals(normalizedAvailability);
+            }
+        }
         if (request.availableForInternship() != null) {
             profile.availableForInternship = request.availableForInternship();
+            if (request.availability() == null && profile.availability == null && profile.availableForInternship) {
+                profile.availability = "open-to-internships";
+            }
         }
+
+        if (request.lookingFor() != null) {
+            String normalizedLookingFor = blankToNull(request.lookingFor());
+            if (normalizedLookingFor != null) {
+                normalizedLookingFor = normalizedLookingFor.toLowerCase(Locale.ROOT);
+                if (!ALLOWED_DATE_LOOKING_FOR.contains(normalizedLookingFor)) {
+                    throw new BadRequestException(
+                        "Invalid lookingFor value. Allowed: " + ALLOWED_DATE_LOOKING_FOR
+                    );
+                }
+            }
+            profile.lookingFor = normalizedLookingFor;
+        }
+
+        if (request.showUniversity() != null) {
+            profile.showUniversity = request.showUniversity();
+        }
+
         if (request.isPaused() != null) {
             profile.isPaused = request.isPaused();
             if (lensType == LensType.DATE) {
@@ -199,12 +260,63 @@ public class ProfileService {
                 }
             }
         }
-        if (request.promptQuestion() != null) {
-            profile.promptQuestion = blankToNull(request.promptQuestion());
+
+        if (request.prompts() != null) {
+            List<UpdateProfileRequest.ProfilePromptInput> validPrompts = new ArrayList<>();
+            for (UpdateProfileRequest.ProfilePromptInput input : request.prompts()) {
+                if (input == null) {
+                    continue;
+                }
+                String q = blankToNull(input.question());
+                String a = blankToNull(input.answer());
+                if (q != null && a != null) {
+                    validPrompts.add(new UpdateProfileRequest.ProfilePromptInput(q, a, input.sortOrder()));
+                }
+            }
+            if (validPrompts.size() > MAX_DATE_PROMPTS) {
+                throw new BadRequestException("A maximum of " + MAX_DATE_PROMPTS + " prompts is allowed.");
+            }
+            ProfilePrompt.delete("profile.id", profile.id);
+            int idx = 0;
+            for (UpdateProfileRequest.ProfilePromptInput input : validPrompts) {
+                ProfilePrompt prompt = new ProfilePrompt();
+                prompt.profile = profile;
+                prompt.question = input.question();
+                prompt.answer = input.answer();
+                prompt.sortOrder = input.sortOrder() != null ? input.sortOrder() : idx;
+                prompt.persist();
+                idx++;
+            }
+            if (!validPrompts.isEmpty()) {
+                profile.promptQuestion = validPrompts.get(0).question();
+                profile.promptAnswer = validPrompts.get(0).answer();
+            } else {
+                profile.promptQuestion = null;
+                profile.promptAnswer = null;
+            }
+        } else {
+            boolean legacyPromptUpdated = false;
+            if (request.promptQuestion() != null) {
+                profile.promptQuestion = blankToNull(request.promptQuestion());
+                legacyPromptUpdated = true;
+            }
+            if (request.promptAnswer() != null) {
+                profile.promptAnswer = blankToNull(request.promptAnswer());
+                legacyPromptUpdated = true;
+            }
+            if (legacyPromptUpdated) {
+                ProfilePrompt.delete("profile.id", profile.id);
+                if (profile.promptQuestion != null && profile.promptAnswer != null) {
+                    ProfilePrompt prompt = new ProfilePrompt();
+                    prompt.profile = profile;
+                    prompt.question = profile.promptQuestion;
+                    prompt.answer = profile.promptAnswer;
+                    prompt.sortOrder = 0;
+                    prompt.persist();
+                }
+            }
         }
-        if (request.promptAnswer() != null) {
-            profile.promptAnswer = blankToNull(request.promptAnswer());
-        }
+
         if (request.skills() != null) {
             profile.skills = sanitizeStringList(request.skills());
         }
@@ -225,16 +337,20 @@ public class ProfileService {
             profile.links = updatedLinks;
         }
         if (request.photos() != null) {
+            List<UpdateProfileRequest.ProfilePhotoInput> validPhotos = request.photos().stream()
+                .filter(input -> input != null && input.url() != null && !input.url().isBlank())
+                .toList();
+            if (validPhotos.size() > MAX_PROFILE_PHOTOS) {
+                throw new BadRequestException("A maximum of " + MAX_PROFILE_PHOTOS + " photos is allowed.");
+            }
             ProfilePhoto.delete("profile.id", profile.id);
             int idx = 0;
-            for (UpdateProfileRequest.ProfilePhotoInput input : request.photos()) {
-                if (input == null || input.url() == null || input.url().isBlank()) {
-                    continue;
-                }
+            for (UpdateProfileRequest.ProfilePhotoInput input : validPhotos) {
                 ProfilePhoto photo = new ProfilePhoto();
                 photo.profile = profile;
                 photo.mediaAssetId = blankToNull(input.mediaAssetId());
                 photo.url = input.url().trim();
+                photo.caption = blankToNull(input.caption());
                 photo.sortOrder = input.sortOrder() != null ? input.sortOrder() : idx;
                 photo.isPrimary = Boolean.TRUE.equals(input.isPrimary()) || idx == 0;
                 photo.persist();
@@ -242,7 +358,7 @@ public class ProfileService {
             }
         }
 
-        return ProfileDto.from(profile, getOrderedPhotos(profile.id));
+        return toProfileDto(profile, false);
     }
 
     @Transactional
@@ -260,7 +376,7 @@ public class ProfileService {
 
         profile.sessionState = sessionState;
         profile.user.activeLens = profile.profileType;
-        return ProfileDto.from(profile, getOrderedPhotos(profile.id));
+        return toProfileDto(profile, false);
     }
 
     @Transactional
@@ -307,8 +423,21 @@ public class ProfileService {
         return lenses.stream().map(LensDto::from).toList();
     }
 
+    private ProfileDto toProfileDto(Profile profile, boolean hideUniversity) {
+        return ProfileDto.from(
+            profile,
+            getOrderedPhotos(profile.id),
+            getOrderedPrompts(profile.id),
+            hideUniversity
+        );
+    }
+
     private List<ProfilePhoto> getOrderedPhotos(Long profileId) {
         return ProfilePhoto.list("profile.id", Sort.by("sortOrder").and("id"), profileId);
+    }
+
+    private List<ProfilePrompt> getOrderedPrompts(Long profileId) {
+        return ProfilePrompt.list("profile.id", Sort.by("sortOrder").and("id"), profileId);
     }
 
     private static List<String> sanitizeStringList(List<String> input) {

@@ -1,93 +1,85 @@
 <script setup lang="ts">
-import { ref } from 'vue'
-import axios from 'axios'
-import { useRouter } from 'vue-router'
-import { Eye, EyeOff, Loader2, AlertTriangle, Check, AlertCircle } from 'lucide-vue-next'
+import { ref } from 'vue';
+import { useRoute, useRouter } from 'vue-router';
+import { Eye, EyeOff, Loader2, AlertTriangle, Check, AlertCircle } from 'lucide-vue-next';
+import { sanitizeRedirectPath } from '../router';
+import { getApiErrorMessage, isApiError } from '../services/api';
+import { useAuthStore } from '../stores/useAuthStore';
 
-const email = ref('')
-const password = ref('')
-const showPassword = ref(false)
-const rememberMe = ref(false)
-const capsLockOn = ref(false)
-const isLoading = ref(false)
-const router = useRouter()
+const email = ref('');
+const password = ref('');
+const showPassword = ref(false);
+const rememberMe = ref(false);
+const capsLockOn = ref(false);
+const isLoading = ref(false);
 
-const emailError = ref('')
-const passwordError = ref('')
-const serverError = ref('')
+const route = useRoute();
+const router = useRouter();
+const authStore = useAuthStore();
+
+const emailError = ref('');
+const passwordError = ref('');
+const serverError = ref('');
 
 const checkCapsLock = (event: KeyboardEvent) => {
-  capsLockOn.value = event.getModifierState('CapsLock')
-}
+  capsLockOn.value =
+    typeof event.getModifierState === 'function'
+      ? event.getModifierState('CapsLock')
+      : false;
+};
 
 const validateForm = () => {
-  let isValid = true
-  emailError.value = ''
-  passwordError.value = ''
-  serverError.value = ''
+  let isValid = true;
+  emailError.value = '';
+  passwordError.value = '';
+  serverError.value = '';
 
-  if (!email.value) {
-    emailError.value = 'Email is required'
-    isValid = false
-  } else if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.value)) {
-    // UPDATED: Generic error message instead of university domain restriction
-    emailError.value = 'Please enter a valid email address'
-    isValid = false
+  if (!email.value.trim()) {
+    emailError.value = 'Email is required';
+    isValid = false;
+  } else if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.value.trim())) {
+    emailError.value = 'Please enter a valid email address';
+    isValid = false;
   }
 
   if (!password.value) {
-    passwordError.value = 'Password is required'
-    isValid = false
+    passwordError.value = 'Password is required';
+    isValid = false;
   }
 
-  return isValid
-}
+  return isValid;
+};
 
 const handleLogin = async () => {
-  if (!validateForm() || isLoading.value) return
-  
-  isLoading.value = true
-  serverError.value = ''
-  
+  if (!validateForm() || isLoading.value) return;
+
+  isLoading.value = true;
+  serverError.value = '';
+
   try {
-    const response = await axios.post('/api/auth/login', {
+    await authStore.login({
       email: email.value,
       password: password.value,
-      rememberMe: rememberMe.value
-    })
+      rememberMe: rememberMe.value,
+    });
 
-    if (response.data?.token) {
-      localStorage.setItem('token', response.data.token)
-      localStorage.setItem('isStudent', String(Boolean(response.data.isStudent)))
-    }
-
-    router.push('/social')
-    
+    const redirect = sanitizeRedirectPath(route.query.redirect);
+    await router.push(redirect ?? '/social');
   } catch (error) {
-    if (axios.isAxiosError(error)) {
-      const status = error.response?.status
-      
-      if (status === 401) {
-        serverError.value = 'Invalid email or password.'
-      } else if (status === 404) {
-        serverError.value = 'User account not found.'
-      } else if (status === 500) {
-        serverError.value = 'Internal server error. Please try again later.'
-      } else {
-        serverError.value = 'A network error occurred. Please check your connection.'
-      }
+    if (isApiError(error) && error.status === 401) {
+      serverError.value = 'Invalid email or password.';
     } else {
-      serverError.value = 'An unexpected error occurred.'
+      serverError.value = getApiErrorMessage(error, 'An unexpected error occurred.');
     }
-    console.error('Autentificare eșuată:', error)
+    console.error('Autentificare eșuată:', error);
   } finally {
-    isLoading.value = false
+    isLoading.value = false;
   }
-}
+};
 
 const togglePassword = () => {
-  showPassword.value = !showPassword.value
-}
+  showPassword.value = !showPassword.value;
+};
 </script>
 
 <template>

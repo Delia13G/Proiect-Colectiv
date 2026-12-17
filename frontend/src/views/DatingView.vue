@@ -3,6 +3,7 @@ import { ref, computed, onMounted } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { storeToRefs } from 'pinia';
 import { SlidersHorizontal, Compass, PauseCircle, ArrowLeft } from 'lucide-vue-next';
+import { useAuthStore } from '../stores/useAuthStore';
 import { useDatingStore } from '../stores/useDatingStore';
 import { useChatStore } from '../stores/useChatStore';
 import { useProfileStore } from '../stores/useProfileStore';
@@ -24,6 +25,7 @@ defineProps<{
 
 const route = useRoute();
 const router = useRouter();
+const authStore = useAuthStore();
 const datingStore = useDatingStore();
 const chatStore = useChatStore();
 const profileStore = useProfileStore();
@@ -36,67 +38,22 @@ const activePage = computed<'discovery' | 'likes'>(() =>
 
 const showFilters = ref(false);
 const showMatchModal = ref(false);
+const isSwiping = ref(false);
 
 const currentUserName = computed(() => profileStore.profile.core.fullName || 'You');
 const currentUserImage = computed(() => profileStore.getEffectiveAvatarForLens('DATE'));
-const currentUserUniversity = computed(() => profileStore.profile.core.university || 'UBB');
-const isVerifiedStudent = computed(() => Boolean(profileStore.profile.core.emailVerified));
-
-const allProfiles: DatingProfile[] = [
-  {
-    id: 1,
-    name: 'Irina',
-    age: 21,
-    university: 'UBB',
-    occupation: 'Psychology',
-    distance: 3,
-    bio: 'I love traveling, discovering new coffee shops, and weekend hikes. Looking for good energy and meaningful conversations!',
-    interests: ['Hiking', 'Coffee', 'Travel'],
-    photos: [
-      'https://images.unsplash.com/photo-1529139574466-a303027c1d8b?w=900',
-      'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=900',
-    ],
-    verifiedStudent: true,
-    recentlyActive: true,
-  },
-  {
-    id: 2,
-    name: 'Maria',
-    age: 22,
-    university: 'UBB',
-    occupation: 'Computer Science',
-    distance: 5,
-    bio: 'Coffee lover, music addict, and weekend explorer.',
-    interests: ['Music', 'Gaming', 'Coffee'],
-    photos: ['https://images.unsplash.com/photo-1524504388940-b1c1722653e1?w=900'],
-    verifiedStudent: true,
-    recentlyActive: true,
-  },
-  {
-    id: 3,
-    name: 'Ana',
-    age: 20,
-    university: 'UTCN',
-    occupation: 'Automation',
-    distance: 8,
-    bio: 'Into photography, road trips, and authentic conversations.',
-    interests: ['Photography', 'Travel', 'Reading'],
-    photos: ['https://images.unsplash.com/photo-1524250502761-1ac6f2e30d43?w=900'],
-    verifiedStudent: false,
-    recentlyActive: false,
-  },
-];
+const isVerifiedStudent = computed(() => authStore.isVerifiedStudent);
 
 interface MatchedPerson {
   id: number;
   name: string;
   image: string | null;
+  chatId?: number | null;
 }
 
 const matchedPerson = ref<MatchedPerson | null>(null);
-const profiles = ref<DatingProfile[]>([...allProfiles]);
+const profiles = ref<DatingProfile[]>([]);
 const currentIndex = ref(0);
-
 const filters = ref<DatingFilters>(createDefaultDatingFilters());
 
 type ActionType = 'pass' | 'like' | 'super-like';
@@ -108,16 +65,15 @@ interface HistoryItem {
 }
 
 const history = ref<HistoryItem[]>([]);
-const likedProfileIds = ref<number[]>([]);
-const passedProfileIds = ref<number[]>([]);
-const superLikedProfileIds = ref<number[]>([]);
 
 const currentProfile = computed<DatingProfile | null>(
   () => profiles.value[currentIndex.value] ?? null
 );
 
-const canUndo = computed(() => history.value.length > 0);
-const actionsDisabled = computed(() => !currentProfile.value || filters.value.isPaused);
+const canUndo = computed(() => history.value.length > 0 && !isSwiping.value);
+const actionsDisabled = computed(
+  () => !currentProfile.value || filters.value.isPaused || isSwiping.value
+);
 
 const activeFiltersCount = computed(() => {
   const defaults = createDefaultDatingFilters();
@@ -133,17 +89,43 @@ const activeFiltersCount = computed(() => {
   return count;
 });
 
-const matchesSameUniversity = (profileUni: string, userUni: string): boolean => {
-  const a = foldText(profileUni);
-  const b = foldText(userUni);
-  if (!a || !b) return true;
-  if (a === b || a.includes(b) || b.includes(a)) return true;
-  const isUbb = (val: string) => val.includes('ubb') || val.includes('babes-bolyai');
-  return isUbb(a) && isUbb(b);
+const loadDeckForFilters = async (activeFilters: DatingFilters) => {
+  const loaded = await datingStore.fetchDiscovery({
+    minAge: activeFilters.minAge,
+    maxAge: activeFilters.maxAge,
+    maxDistanceKm: activeFilters.maxDistance,
+    verifiedStudentsOnly: activeFilters.verifiedStudentsOnly,
+    sameUniversityOnly: activeFilters.sameUniversityOnly,
+  });
+
+  const selectedInterestsFolded = activeFilters.interests.map((i) => foldText(i));
+  profiles.value =
+    selectedInterestsFolded.length === 0
+      ? loaded
+      : loaded.filter((profile) =>
+          selectedInterestsFolded.some((interest) =>
+            profile.interests.some((pi) => foldText(pi) === interest)
+          )
+        );
+  currentIndex.value = 0;
+  history.value = [];
 };
 
-onMounted(() => {
+onMounted(async () => {
   void datingStore.fetchSidebarData();
+  const savedPrefs = await datingStore.loadPreferences();
+  if (savedPrefs) {
+    filters.value = {
+      minAge: savedPrefs.minAge,
+      maxAge: savedPrefs.maxAge,
+      maxDistance: savedPrefs.maxDistanceKm,
+      interests: [...(savedPrefs.interests ?? [])],
+      verifiedStudentsOnly: Boolean(savedPrefs.verifiedStudentsOnly),
+      sameUniversityOnly: Boolean(savedPrefs.sameUniversityOnly),
+      isPaused: Boolean(savedPrefs.isPaused),
+    };
+  }
+  await loadDeckForFilters(filters.value);
 });
 
 const nextProfile = () => {
@@ -154,121 +136,101 @@ const nextProfile = () => {
   }
 };
 
-const registerAction = (action: ActionType) => {
-  if (!currentProfile.value || filters.value.isPaused) return;
+const registerAction = async (action: ActionType) => {
+  if (!currentProfile.value || filters.value.isPaused || isSwiping.value) return;
 
   const profile = currentProfile.value;
-  history.value.push({
-    profileId: profile.id,
-    previousIndex: currentIndex.value,
-    action,
-  });
+  const direction =
+    action === 'pass' ? 'PASS' : action === 'like' ? 'LIKE' : 'SUPER_LIKE';
 
-  if (action === 'pass') passedProfileIds.value.push(profile.id);
-  else if (action === 'like') likedProfileIds.value.push(profile.id);
-  else superLikedProfileIds.value.push(profile.id);
+  isSwiping.value = true;
+  try {
+    const result = await datingStore.swipe(profile.id, direction);
 
-  // Demo match on first profile
-  if ((action === 'like' || action === 'super-like') && profile.id === 1) {
-    const cover = profile.photos[0] ?? '';
-    datingStore.receiveNewMatch({
-      id: profile.id,
-      name: profile.name,
-      image: cover,
-      online: profile.recentlyActive,
+    history.value.push({
+      profileId: profile.id,
+      previousIndex: currentIndex.value,
+      action,
     });
-    matchedPerson.value = {
-      id: profile.id,
-      name: profile.name,
-      image: cover || null,
-    };
-    showMatchModal.value = true;
-  }
 
-  nextProfile();
+    if (result.matched) {
+      const cover = profile.photos[0] ?? '';
+      matchedPerson.value = {
+        id: profile.id,
+        name: profile.name,
+        image: cover || null,
+        chatId: result.chatId ?? null,
+      };
+      showMatchModal.value = true;
+    }
+
+    nextProfile();
+  } finally {
+    isSwiping.value = false;
+  }
 };
 
 const undoProfile = () => {
   if (!canUndo.value) return;
   const lastAction = history.value.pop();
   if (!lastAction) return;
-
-  if (lastAction.action === 'pass') {
-    passedProfileIds.value = passedProfileIds.value.filter((id) => id !== lastAction.profileId);
-  } else if (lastAction.action === 'like') {
-    likedProfileIds.value = likedProfileIds.value.filter((id) => id !== lastAction.profileId);
-  } else {
-    superLikedProfileIds.value = superLikedProfileIds.value.filter(
-      (id) => id !== lastAction.profileId
-    );
-  }
-
   currentIndex.value = lastAction.previousIndex;
 };
 
-const applyFilters = (newFilters: DatingFilters) => {
+const applyFilters = async (newFilters: DatingFilters) => {
   filters.value = {
     ...newFilters,
     interests: [...newFilters.interests],
   };
 
-  currentIndex.value = 0;
-  history.value = [];
-
-  const selectedInterestsFolded = filters.value.interests.map((i) => foldText(i));
-
-  profiles.value = allProfiles.filter((profile) => {
-    const ageMatches =
-      profile.age >= filters.value.minAge && profile.age <= filters.value.maxAge;
-    const distanceMatches = profile.distance <= filters.value.maxDistance;
-    const verifiedMatches = !filters.value.verifiedStudentsOnly || profile.verifiedStudent;
-    const universityMatches =
-      !filters.value.sameUniversityOnly ||
-      matchesSameUniversity(profile.university, currentUserUniversity.value);
-    const interestsMatch =
-      selectedInterestsFolded.length === 0 ||
-      selectedInterestsFolded.some((interest) =>
-        profile.interests.some((pi) => foldText(pi) === interest)
-      );
-
-    return (
-      ageMatches &&
-      distanceMatches &&
-      verifiedMatches &&
-      universityMatches &&
-      interestsMatch
-    );
+  await datingStore.savePreferences({
+    minAge: filters.value.minAge,
+    maxAge: filters.value.maxAge,
+    maxDistanceKm: filters.value.maxDistance,
+    interests: filters.value.interests,
+    verifiedStudentsOnly: filters.value.verifiedStudentsOnly,
+    sameUniversityOnly: filters.value.sameUniversityOnly,
+    isPaused: filters.value.isPaused,
   });
+
+  await loadDeckForFilters(filters.value);
 };
 
-const handleLikeBack = (profileId: number) => {
-  const createdMatch = datingStore.likeBack(profileId);
+const handleLikeBack = async (profileId: number) => {
+  const createdMatch = await datingStore.likeBack(profileId);
   if (!createdMatch) return;
 
   matchedPerson.value = {
-    id: createdMatch.id,
+    id: createdMatch.userId,
     name: createdMatch.name,
     image: createdMatch.image || null,
+    chatId: createdMatch.chatRoomId ?? null,
   };
   showMatchModal.value = true;
 };
 
-const handleSendMessage = () => {
+const handleSendMessage = async () => {
   if (!matchedPerson.value) return;
 
   const target = matchedPerson.value;
   showMatchModal.value = false;
 
-  const targetChatId = chatStore.openOrCreateDirectChat('DATE', {
-    id: `date-match-${target.id}`,
-    name: target.name,
-    avatarUrl: target.image,
-  });
+  let targetChatId = target.chatId ?? null;
+  if (!targetChatId) {
+    const resolved = await chatStore.openOrCreateDirectChat('DATE', {
+      id: target.id,
+      name: target.name,
+      avatarUrl: target.image,
+    });
+    targetChatId = resolved !== null ? Number(resolved) : null;
+  }
 
-  void router.push({
-    name: 'dating-chats',
-    params: { id: String(targetChatId) },
-  });
+  if (targetChatId) {
+    void router.push({
+      name: 'dating-chats',
+      params: { id: String(targetChatId) },
+    });
+  }
 };
 
 const continueDiscovery = () => {

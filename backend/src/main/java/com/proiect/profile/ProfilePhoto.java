@@ -1,5 +1,7 @@
 package com.proiect.profile;
 
+import java.time.Instant;
+
 import io.quarkus.hibernate.orm.panache.PanacheEntityBase;
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
@@ -11,7 +13,6 @@ import jakarta.persistence.JoinColumn;
 import jakarta.persistence.ManyToOne;
 import jakarta.persistence.PrePersist;
 import jakarta.persistence.Table;
-import java.time.Instant;
 
 @Entity
 @Table(name = "profile_photos")
@@ -30,6 +31,9 @@ public class ProfilePhoto extends PanacheEntityBase {
 
     @Column(name = "url", nullable = false, length = 500)
     public String url;
+
+    @Column(name = "caption", length = 100)
+    public String caption;
 
     @Column(name = "sort_order", nullable = false)
     public int sortOrder = 0;

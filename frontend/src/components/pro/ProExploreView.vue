@@ -153,15 +153,18 @@ const handleAcceptConnection = async (connectionId: number) => {
     return;
   }
 
-  const fallbackChatId = chatStore.openOrCreateDirectChat('PRO', {
+  const fallbackChatId = await chatStore.openOrCreateDirectChat('PRO', {
     id: accepted.requesterId,
     name: accepted.requesterName,
     avatarUrl: accepted.requesterAvatar,
   });
-  void router.push({
-    name: 'pro-chats',
-    params: { id: String(fallbackChatId) },
-  });
+  if (fallbackChatId !== null) {
+    void router.push({
+      name: 'pro-chats',
+      params: { id: String(fallbackChatId) },
+    });
+  }
+  
 };
 
 const handleTabKeyDown = (event: KeyboardEvent) => {

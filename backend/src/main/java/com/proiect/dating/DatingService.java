@@ -1,10 +1,22 @@
 package com.proiect.dating;
 
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Optional;
+import java.util.stream.Collectors;
+
 import com.proiect.common.ChatProvisioningService;
 import com.proiect.common.LensType;
 import com.proiect.common.NotificationPublisher;
 import com.proiect.profile.Profile;
+import com.proiect.profile.ProfilePhoto;
+import com.proiect.profile.ProfilePhotoDto;
+import com.proiect.profile.ProfilePrompt;
+import com.proiect.profile.ProfilePromptDto;
 import com.proiect.profile.User;
+
+import io.quarkus.panache.common.Sort;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import jakarta.transaction.Transactional;
@@ -13,11 +25,6 @@ import jakarta.ws.rs.ForbiddenException;
 import jakarta.ws.rs.NotFoundException;
 import jakarta.ws.rs.WebApplicationException;
 import jakarta.ws.rs.core.Response;
-import java.time.Instant;
-import java.util.ArrayList;
-import java.util.List;
-import java.util.Optional;
-import java.util.stream.Collectors;
 
 @ApplicationScoped
 public class DatingService {
@@ -41,24 +48,31 @@ public class DatingService {
         String presenceStatus,
         String bio,
         String vibe,
+        String lookingFor,
+        boolean isVerifiedStudent,
         List<String> interests,
+        List<ProfilePhotoDto> photos,
+        List<ProfilePromptDto> prompts,
         Integer age,
         double distanceKm,
         boolean isLiked,
         boolean isSuperLiked,
         boolean isMatched
-    ) {}
+    ) {
+    }
 
     public record SwipeRequest(
         Long targetUserId,
-        String direction // 'PASS', 'LIKE', 'SUPER_LIKE'
-    ) {}
+        String direction
+    ) {
+    }
 
     public record SwipeResultDto(
         boolean matched,
         Long matchId,
         Long chatId
-    ) {}
+    ) {
+    }
 
     public record DatingMatchDto(
         Long id,
@@ -67,7 +81,8 @@ public class DatingService {
         Long chatRoomId,
         Instant matchedAt,
         DatingProfileDto profile
-    ) {}
+    ) {
+    }
 
     public record DatingPreferencesDto(
         int minAge,
@@ -77,7 +92,8 @@ public class DatingService {
         boolean verifiedStudentsOnly,
         boolean sameUniversityOnly,
         boolean isPaused
-    ) {}
+    ) {
+    }
 
     private void validateStudentFilters(User currentUser, boolean verifiedStudentsOnly, boolean sameUniversityOnly) {
         if ((verifiedStudentsOnly || sameUniversityOnly) && !currentUser.isVerifiedStudent()) {
@@ -89,6 +105,7 @@ public class DatingService {
         }
     }
 
+    @Transactional
     public DatingPreferencesDto getPreferences(Long currentUserId) {
         User user = User.findById(currentUserId);
         if (user == null) {
@@ -119,6 +136,9 @@ public class DatingService {
 
     @Transactional
     public DatingPreferencesDto updatePreferences(Long currentUserId, DatingPreferencesDto req) {
+        if (req == null) {
+            throw new BadRequestException("Dating preferences payload is required.");
+        }
         User user = User.findById(currentUserId);
         if (user == null) {
             throw new NotFoundException("User not found.");
@@ -138,6 +158,11 @@ public class DatingService {
         pref.sameUniversityOnly = req.sameUniversityOnly();
         pref.isPaused = req.isPaused();
         pref.persist();
+
+        Profile dateProfile = Profile.find("user = ?1 and profileType = ?2", user, LensType.DATE).firstResult();
+        if (dateProfile != null) {
+            dateProfile.isPaused = req.isPaused();
+        }
 
         return new DatingPreferencesDto(
             pref.minAge,
@@ -173,18 +198,15 @@ public class DatingService {
 
         validateStudentFilters(currentUser, effectiveVerifiedOnly, effectiveSameUniOnly);
 
-        // Get blocked users and users who blocked current user
         List<UserBlock> blocks1 = UserBlock.find("userId", currentUserId).list();
         List<UserBlock> blocks2 = UserBlock.find("blockedUserId", currentUserId).list();
         List<Long> blockedIds = new ArrayList<>();
         for (UserBlock b : blocks1) blockedIds.add(b.blockedUserId);
         for (UserBlock b : blocks2) blockedIds.add(b.userId);
 
-        // Get already swiped IDs
         List<DatingSwipe> swipes = DatingSwipe.find("userId", currentUserId).list();
         List<Long> swipedIds = swipes.stream().map(s -> s.targetUserId).collect(Collectors.toList());
 
-        // Get existing matches IDs
         List<DatingMatch> matches = DatingMatch.find("userOneId = ?1 or userTwoId = ?1", currentUserId).list();
         List<Long> matchedIds = new ArrayList<>();
         for (DatingMatch m : matches) {
@@ -206,8 +228,11 @@ public class DatingService {
             }
 
             Profile profile = Profile.find("user = ?1 and profileType = ?2", u, LensType.DATE).firstResult();
+            if (profile != null && profile.isPaused) {
+                continue;
+            }
             if (profile == null) {
-                profile = Profile.find("user = ?1", u).firstResult(); // fallback to any profile
+                profile = Profile.find("user = ?1", u).firstResult();
             }
 
             if (effectiveVerifiedOnly && !u.isVerifiedStudent()) {
@@ -229,35 +254,13 @@ public class DatingService {
                 continue;
             }
 
-            List<String> interests = profile != null ? profile.interests : new ArrayList<>();
+            List<String> interests = profile != null && profile.interests != null ? profile.interests : new ArrayList<>();
             if (interest != null && !interest.trim().isEmpty()) {
                 boolean matchesInterest = interests.stream().anyMatch(i -> i.toLowerCase().contains(interest.toLowerCase()));
                 if (!matchesInterest) continue;
             }
 
-            String bio = profile != null ? profile.bio : null;
-            String vibe = profile != null ? profile.vibe : null;
-
-            result.add(new DatingProfileDto(
-                u.id,
-                u.firstName,
-                u.lastName,
-                u.username,
-                u.avatarUrl,
-                u.university,
-                u.city,
-                u.latitude,
-                u.longitude,
-                String.valueOf(u.presenceStatus),
-                bio,
-                vibe,
-                interests,
-                age,
-                distance,
-                false,
-                false,
-                false
-            ));
+            result.add(toProfileDto(u, profile, age, distance, false, false, false));
         }
 
         return result;
@@ -277,8 +280,11 @@ public class DatingService {
             throw new NotFoundException("Target user not found.");
         }
 
-        // Check user blocks defensively
-        long blockCount = UserBlock.count("(userId = ?1 and blockedUserId = ?2) or (userId = ?2 and blockedUserId = ?1)", currentUserId, request.targetUserId());
+        long blockCount = UserBlock.count(
+            "(userId = ?1 and blockedUserId = ?2) or (userId = ?2 and blockedUserId = ?1)",
+            currentUserId,
+            request.targetUserId()
+        );
         if (blockCount > 0) {
             throw new ForbiddenException("Cannot interact with this user due to blocks.");
         }
@@ -288,7 +294,6 @@ public class DatingService {
             throw new BadRequestException("Invalid swipe direction. Allowed: PASS, LIKE, SUPER_LIKE.");
         }
 
-        // Upsert swipe
         DatingSwipe swipe = DatingSwipe.find("userId = ?1 and targetUserId = ?2", currentUserId, request.targetUserId()).firstResult();
         if (swipe == null) {
             swipe = new DatingSwipe();
@@ -299,21 +304,28 @@ public class DatingService {
         swipe.persist();
 
         if (dir.equals("LIKE") || dir.equals("SUPER_LIKE")) {
-            // Check if target user has liked current user
-            DatingSwipe targetSwipe = DatingSwipe.find("userId = ?1 and targetUserId = ?2 and direction in ('LIKE', 'SUPER_LIKE')", request.targetUserId(), currentUserId).firstResult();
+            DatingSwipe targetSwipe = DatingSwipe.find(
+                "userId = ?1 and targetUserId = ?2 and direction in ('LIKE', 'SUPER_LIKE')",
+                request.targetUserId(),
+                currentUserId
+            ).firstResult();
             if (targetSwipe != null) {
-                // Mutual match!
                 Long u1 = Math.min(currentUserId, request.targetUserId());
                 Long u2 = Math.max(currentUserId, request.targetUserId());
 
-                DatingMatch existingMatch = DatingMatch.find("(userOneId = ?1 and userTwoId = ?2) or (userOneId = ?2 and userTwoId = ?1)", u1, u2).firstResult();
+                DatingMatch existingMatch = DatingMatch.find(
+                    "(userOneId = ?1 and userTwoId = ?2) or (userOneId = ?2 and userTwoId = ?1)",
+                    u1,
+                    u2
+                ).firstResult();
                 if (existingMatch == null) {
                     existingMatch = new DatingMatch();
                     existingMatch.userOneId = u1;
                     existingMatch.userTwoId = u2;
 
-                    // Provision direct chat
-                    Optional<Long> chatId = chatProvisioningService.ensureDirectChat(LensType.DATE, currentUserId, request.targetUserId(), "It's a match!");
+                    Optional<Long> chatId = chatProvisioningService.ensureDirectChat(
+                        LensType.DATE, currentUserId, request.targetUserId(), "It's a match!"
+                    );
                     if (chatId.isPresent()) {
                         existingMatch.chatRoomId = chatId.get();
                     } else {
@@ -327,7 +339,7 @@ public class DatingService {
                         LensType.DATE,
                         "DATING_MATCH",
                         "It's a Match! 🎉",
-                        "You and " + (currentUser != null ? currentUser.firstName : "someone") + " liked each other.",
+                        "You and " + (currentUser != null ? currentUser.displayName() : "someone") + " liked each other.",
                         existingMatch.id.toString()
                     );
                 }
@@ -337,6 +349,18 @@ public class DatingService {
         }
 
         return new SwipeResultDto(false, null, null);
+    }
+
+    @Transactional
+    public void unmatch(Long currentUserId, Long matchId) {
+        DatingMatch match = DatingMatch.findById(matchId);
+        if (match == null) {
+            throw new NotFoundException("Match not found.");
+        }
+        if (!match.userOneId.equals(currentUserId) && !match.userTwoId.equals(currentUserId)) {
+            throw new ForbiddenException("You do not have permission to remove this match.");
+        }
+        match.delete();
     }
 
     public List<DatingMatchDto> getMatches(Long currentUserId) {
@@ -354,28 +378,7 @@ public class DatingService {
             }
 
             int age = otherUser.computeAge() != null ? otherUser.computeAge() : 22;
-            List<String> interests = profile != null ? profile.interests : new ArrayList<>();
-
-            DatingProfileDto profileDto = new DatingProfileDto(
-                otherUser.id,
-                otherUser.firstName,
-                otherUser.lastName,
-                otherUser.username,
-                otherUser.avatarUrl,
-                otherUser.university,
-                otherUser.city,
-                otherUser.latitude,
-                otherUser.longitude,
-                String.valueOf(otherUser.presenceStatus),
-                profile != null ? profile.bio : null,
-                profile != null ? profile.vibe : null,
-                interests,
-                age,
-                0.0,
-                true,
-                false,
-                true
-            );
+            DatingProfileDto profileDto = toProfileDto(otherUser, profile, age, 0.0, true, false, true);
 
             result.add(new DatingMatchDto(
                 m.id,
@@ -391,8 +394,10 @@ public class DatingService {
     }
 
     public List<DatingProfileDto> getLikesReceived(Long currentUserId) {
-        // Find users who liked current user
-        List<DatingSwipe> likes = DatingSwipe.<DatingSwipe>find("targetUserId = ?1 and direction in ('LIKE', 'SUPER_LIKE')", currentUserId).list();
+        List<DatingSwipe> likes = DatingSwipe.<DatingSwipe>find(
+            "targetUserId = ?1 and direction in ('LIKE', 'SUPER_LIKE')",
+            currentUserId
+        ).list();
         List<Long> likedByMe = DatingSwipe.<DatingSwipe>find("userId = ?1", currentUserId).list()
             .stream().map(s -> s.targetUserId).collect(Collectors.toList());
 
@@ -405,7 +410,7 @@ public class DatingService {
         List<DatingProfileDto> result = new ArrayList<>();
         for (DatingSwipe swipe : likes) {
             if (likedByMe.contains(swipe.userId) || matchedIds.contains(swipe.userId)) {
-                continue; // already swiped or matched
+                continue;
             }
             User u = User.findById(swipe.userId);
             if (u == null) continue;
@@ -416,22 +421,9 @@ public class DatingService {
             }
 
             int age = u.computeAge() != null ? u.computeAge() : 22;
-            List<String> interests = profile != null ? profile.interests : new ArrayList<>();
-
-            result.add(new DatingProfileDto(
-                u.id,
-                u.firstName,
-                u.lastName,
-                u.username,
-                u.avatarUrl,
-                u.university,
-                u.city,
-                u.latitude,
-                u.longitude,
-                String.valueOf(u.presenceStatus),
-                profile != null ? profile.bio : null,
-                profile != null ? profile.vibe : null,
-                interests,
+            result.add(toProfileDto(
+                u,
+                profile,
                 age,
                 0.0,
                 swipe.direction.equals("LIKE"),
@@ -443,6 +435,60 @@ public class DatingService {
         return result;
     }
 
+    private DatingProfileDto toProfileDto(
+        User u,
+        Profile profile,
+        int age,
+        double distance,
+        boolean isLiked,
+        boolean isSuperLiked,
+        boolean isMatched
+    ) {
+        List<ProfilePhotoDto> photos = profile != null
+            ? ProfilePhoto.<ProfilePhoto>list("profile.id", Sort.by("sortOrder").and("id"), profile.id)
+                .stream().map(ProfilePhotoDto::from).toList()
+            : List.of();
+
+        List<ProfilePromptDto> prompts = profile != null
+            ? ProfilePrompt.<ProfilePrompt>list("profile.id", Sort.by("sortOrder").and("id"), profile.id)
+                .stream().map(ProfilePromptDto::from).toList()
+            : List.of();
+
+        String resolvedAvatar = u.avatarUrl;
+        if (profile != null && profile.avatarOverrideUrl != null && !profile.avatarOverrideUrl.isBlank()) {
+            resolvedAvatar = profile.avatarOverrideUrl;
+        } else if (!photos.isEmpty()) {
+            resolvedAvatar = photos.get(0).url();
+        }
+
+        boolean hideUni = profile != null && profile.profileType == LensType.DATE && !profile.showUniversity;
+
+        return new DatingProfileDto(
+            u.id,
+            u.firstName,
+            u.lastName,
+            u.username,
+            resolvedAvatar,
+            hideUni ? null : u.university,
+            u.city,
+            u.latitude,
+            u.longitude,
+            String.valueOf(u.presenceStatus),
+            profile != null ? profile.bio : null,
+            profile != null ? profile.vibe : null,
+            profile != null ? profile.lookingFor : null,
+            u.isVerifiedStudent(),
+            profile != null && profile.interests != null ? List.copyOf(profile.interests) : List.of(),
+            photos,
+            prompts,
+            age,
+            Math.round(distance * 10.0) / 10.0,
+            isLiked,
+            isSuperLiked,
+            isMatched
+        );
+    }
+
     private double calculateDistance(Double lat1, Double lon1, Double lat2, Double lon2) {
         if (lat1 == null || lon1 == null || lat2 == null || lon2 == null) {
             return 0.0;
@@ -450,9 +496,9 @@ public class DatingService {
         double earthRadiusKm = 6371.0;
         double dLat = Math.toRadians(lat2 - lat1);
         double dLon = Math.toRadians(lon2 - lon1);
-        double a = Math.sin(dLat / 2) * Math.sin(dLat / 2) +
-                   Math.cos(Math.toRadians(lat1)) * Math.cos(Math.toRadians(lat2)) *
-                   Math.sin(dLon / 2) * Math.sin(dLon / 2);
+        double a = Math.sin(dLat / 2) * Math.sin(dLat / 2)
+            + Math.cos(Math.toRadians(lat1)) * Math.cos(Math.toRadians(lat2))
+            * Math.sin(dLon / 2) * Math.sin(dLon / 2);
         double c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
         return earthRadiusKm * c;
     }

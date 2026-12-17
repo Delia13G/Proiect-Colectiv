@@ -41,31 +41,16 @@ const handleOpenGroup = (squadId: number) => {
   const squad = squads.value.find((s) => s.id === squadId);
   if (!squad) return;
 
-  const targetChatId = chatStore.openOrCreateFromSocialChat({
-    id: 5000 + squad.id,
-    name: squad.name,
-    avatar: squad.image,
-    isGroup: true,
-  });
-
-  navigateToSocialChat(targetChatId);
+  if (squad.chatRoomId) {
+    navigateToSocialChat(squad.chatRoomId);
+    return;
+  }
+  void router.push({ name: 'social-groups', query: { group: String(squad.id) } });
 };
 
 const handleOpenChat = (chatId: number) => {
-  const selected = sortedChats.value.find((c) => c.id === chatId);
-  if (!selected) return;
-
-  const isGroupChat =
-    'isGroup' in selected && typeof selected.isGroup === 'boolean'
-      ? selected.isGroup
-      : selected.name.toLowerCase().includes('squad');
-
-  const targetChatId = chatStore.openOrCreateFromSocialChat({
-    ...selected,
-    isGroup: isGroupChat,
-  });
-
-  navigateToSocialChat(targetChatId);
+  chatStore.markChatAsRead('SOCIAL', chatId);
+  navigateToSocialChat(chatId);
 };
 </script>
 

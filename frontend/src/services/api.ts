@@ -70,10 +70,22 @@ const resolveApiBaseUrl = (): string => {
   if (configured) {
     return configured.replace(/\/+$/, '');
   }
-  return import.meta.env.DEV ? 'http://localhost:8080' : '';
+  return '';
 };
 
 export const API_BASE_URL = resolveApiBaseUrl();
+
+export const resolveWsUrl = (path: string): string => {
+  const cleanPath = path.startsWith('/') ? path : `/${path}`;
+  if (API_BASE_URL) {
+    return `${API_BASE_URL.replace(/^http/i, 'ws')}${cleanPath}`;
+  }
+  if (typeof window === 'undefined') {
+    return `ws://localhost:8080${cleanPath}`;
+  }
+  const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  return `${protocol}//${window.location.host}${cleanPath}`;
+};
 
 let authHandlers: ApiAuthHandlers = {};
 
@@ -89,17 +101,30 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null;
 
 const extractViolations = (data: unknown): ApiValidationViolation[] => {
-  if (!isRecord(data) || !Array.isArray(data.violations)) return [];
+  if (!isRecord(data)) return [];
   const result: ApiValidationViolation[] = [];
-  for (const item of data.violations) {
-    if (!isRecord(item) || typeof item.message !== 'string') continue;
-    const msg = item.message.trim();
-    if (!msg) continue;
-    result.push({
-      field: typeof item.field === 'string' ? item.field.trim() : undefined,
-      message: msg,
-    });
+
+  if (Array.isArray(data.violations)) {
+    for (const item of data.violations) {
+      if (!isRecord(item) || typeof item.message !== 'string') continue;
+      const msg = item.message.trim();
+      if (!msg) continue;
+      result.push({
+        field: typeof item.field === 'string' ? item.field.trim() : undefined,
+        message: msg,
+      });
+    }
   }
+
+  if (isRecord(data.fieldErrors)) {
+    for (const [field, rawMsg] of Object.entries(data.fieldErrors)) {
+      if (typeof rawMsg !== 'string') continue;
+      const msg = rawMsg.trim();
+      if (!msg) continue;
+      result.push({ field, message: msg });
+    }
+  }
+
   return result;
 };
 
@@ -207,7 +232,6 @@ export const getApiErrorMessage = (
 const api = axios.create({
   baseURL: API_BASE_URL,
   timeout: DEFAULT_TIMEOUT_MS,
-  withCredentials: true,
   headers: {
     'Content-Type': 'application/json',
     Accept: 'application/json',
@@ -221,7 +245,11 @@ api.interceptors.request.use((config: InternalAxiosRequestConfig) => {
     headers.delete('Content-Type');
   }
 
-  const token = (authHandlers.getAccessToken?.() ?? (typeof localStorage !== 'undefined' ? localStorage.getItem('token') : null))?.trim();
+  const token = (
+    authHandlers.getAccessToken?.() ??
+    (typeof localStorage !== 'undefined' ? localStorage.getItem('token') : null)
+  )?.trim();
+
   if (token && !headers.has('Authorization')) {
     headers.set('Authorization', `Bearer ${token}`);
   }

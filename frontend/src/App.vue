@@ -5,7 +5,7 @@ import TopNavBar from './components/layout/TopNavBar.vue';
 import NavigationSidebar from './components/layout/NavigationSidebar.vue';
 import DailyQuestionModal from './components/daily/DailyQuestionModal.vue';
 import { useChatDrafts } from './composables/useChatDrafts';
-import { resetApiAuth } from './services/api';
+import { useAuthStore } from './stores/useAuthStore';
 import { useChatStore } from './stores/useChatStore';
 import { useDailyQuestionStore } from './stores/useDailyQuestionStore';
 import { useProfileStore } from './stores/useProfileStore';
@@ -14,10 +14,11 @@ import type { ChatLens } from './types/chat';
 
 const route = useRoute();
 const router = useRouter();
+const authStore = useAuthStore();
 const chatStore = useChatStore();
 const dailyQuestionStore = useDailyQuestionStore();
 const profileStore = useProfileStore();
-const { clearAllDrafts, setDraftUserScope } = useChatDrafts();
+const { setDraftUserScope } = useChatDrafts();
 
 watch(
   () => chatStore.currentUserId,
@@ -55,7 +56,9 @@ const hasUnansweredDailyQuestion = computed(() =>
 );
 
 const isDailyQuestionAutoOpenRoute = computed(() => {
-  if (hideLayout.value || isActiveLensPaused.value) return false;
+  if (hideLayout.value || !authStore.isAuthenticated || isActiveLensPaused.value) {
+    return false;
+  }
   if (route.name === 'pro-home' || route.name === 'Social') return true;
   if (route.name === 'dating' && route.query.view !== 'likes') return true;
   return false;
@@ -64,14 +67,19 @@ const isDailyQuestionAutoOpenRoute = computed(() => {
 let dailyAutoOpenTimer: ReturnType<typeof setTimeout> | null = null;
 
 watch(
-  [hideLayout, isDailyQuestionAutoOpenRoute, activeLens],
-  ([layoutHidden, shouldAutoOpen, lens], _prev, onCleanup) => {
+  [
+    hideLayout,
+    () => authStore.isAuthenticated,
+    isDailyQuestionAutoOpenRoute,
+    activeLens,
+  ],
+  ([layoutHidden, authenticated, shouldAutoOpen, lens], _prev, onCleanup) => {
     if (dailyAutoOpenTimer) {
       clearTimeout(dailyAutoOpenTimer);
       dailyAutoOpenTimer = null;
     }
 
-    if (layoutHidden) return;
+    if (layoutHidden || !authenticated) return;
 
     if (!shouldAutoOpen) {
       void dailyQuestionStore.ensureQuestionLoaded(lens);
@@ -95,7 +103,7 @@ watch(
 
 const handleVisibilityChange = () => {
   if (typeof document === 'undefined' || document.visibilityState !== 'visible') return;
-  if (hideLayout.value) return;
+  if (hideLayout.value || !authStore.isAuthenticated) return;
 
   if (isDailyQuestionAutoOpenRoute.value) {
     void dailyQuestionStore.maybeAutoOpen(activeLens.value);
@@ -148,13 +156,9 @@ const handleOpenSettings = () => {
   handleOpenProfile();
 };
 
-const handleLogout = () => {
-  chatStore.cleanupResources();
-  dailyQuestionStore.resetState();
-  profileStore.clearAllBlobUrls();
-  clearAllDrafts();
-  resetApiAuth();
-  void router.push({ name: 'login' });
+const handleLogout = async () => {
+  await authStore.logout(true);
+  await router.replace({ name: 'login' });
 };
 
 const handleOpenLikes = () => {

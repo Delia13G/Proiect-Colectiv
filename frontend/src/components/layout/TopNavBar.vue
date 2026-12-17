@@ -11,6 +11,7 @@ import {
   type Component,
 } from 'vue';
 import { useRouter, useRoute } from 'vue-router';
+import { storeToRefs } from 'pinia';
 import {
   Flame,
   Users,
@@ -23,11 +24,17 @@ import {
   CheckCheck,
   Sparkles,
 } from 'lucide-vue-next';
-import api from '../../services/api';
 import { useChatStore } from '../../stores/useChatStore';
-import { getLensTheme, normalizeLens } from '../../utils/lensTheme';
+import { useDailyQuestionStore } from '../../stores/useDailyQuestionStore';
+import { useNotificationStore } from '../../stores/useNotificationStore';
+import {
+  getChatRouteNameForLens,
+  getLensTheme,
+  normalizeLens,
+} from '../../utils/lensTheme';
 import { getAvatarInitials, getAvatarTone } from '../../utils/avatar';
 import { sanitizeSafeUrl } from '../../utils/url';
+import type { NotificationItem } from '../../services/notificationService';
 import type { ChatLens } from '../../types/chat';
 
 export interface TopNavBarProps {
@@ -56,6 +63,14 @@ const emit = defineEmits<{
 const router = useRouter();
 const route = useRoute();
 const chatStore = useChatStore();
+const dailyQuestionStore = useDailyQuestionStore();
+const notificationStore = useNotificationStore();
+
+const {
+  items: notificationsList,
+  isLoadingList: isLoadingNotifications,
+  totalUnread: totalBackendUnread,
+} = storeToRefs(notificationStore);
 
 const dropdownMenuId = `top-nav-profile-menu-${useId()}`;
 let isUnmounted = false;
@@ -125,83 +140,55 @@ const LENS_CONFIG: Record<ChatLens, LensNavConfig> = {
 const activeConfig = computed<LensNavConfig>(() => LENS_CONFIG[activeLens.value]);
 const activeTheme = computed(() => getLensTheme(activeLens.value));
 
-const backendUnread = ref<Record<ChatLens, number>>({ DATE: 0, SOCIAL: 0, PRO: 0 });
-const notificationsList = ref<Array<{
-  id: number;
-  lens: ChatLens;
-  type: string;
-  title: string;
-  body: string;
-  isRead: boolean;
-  createdAt: string;
-}>>([]);
 const isNotificationsOpen = ref(false);
-const isLoadingNotifications = ref(false);
 const notifContainerRef = ref<HTMLElement | null>(null);
-let notifPollTimer: ReturnType<typeof setInterval> | null = null;
-
-const totalBackendUnread = computed(
-  () => backendUnread.value.DATE + backendUnread.value.SOCIAL + backendUnread.value.PRO
-);
-
-const fetchBackendNotifications = async () => {
-  if (!localStorage.getItem('token')) return;
-  try {
-    const { data } = await api.get<{ DATE?: number; SOCIAL?: number; PRO?: number }>(
-      '/api/notifications/unread'
-    );
-    backendUnread.value = {
-      DATE: data.DATE ?? 0,
-      SOCIAL: data.SOCIAL ?? 0,
-      PRO: data.PRO ?? 0,
-    };
-  } catch {
-    // ignore transient polling errors
-  }
-};
 
 const toggleNotificationsDropdown = async () => {
   isDropdownOpen.value = false;
   isNotificationsOpen.value = !isNotificationsOpen.value;
-  if (isNotificationsOpen.value && localStorage.getItem('token')) {
-    isLoadingNotifications.value = true;
-    try {
-      const { data } = await api.get<{ items: typeof notificationsList.value }>('/api/notifications', {
-        params: { page: 0, size: 20 },
-      });
-      notificationsList.value = data.items;
-    } finally {
-      isLoadingNotifications.value = false;
-    }
+  if (isNotificationsOpen.value) {
+    await notificationStore.fetchNotifications(25);
   }
 };
 
-const handleNotificationClick = async (item: (typeof notificationsList.value)[number]) => {
-  if (!item.isRead) {
-    await api.put(`/api/notifications/${item.id}/read`);
-    item.isRead = true;
-    if (backendUnread.value[item.lens] > 0) backendUnread.value[item.lens]--;
-  }
+const handleNotificationClick = async (item: NotificationItem) => {
+  void notificationStore.markAsRead(item.id);
   isNotificationsOpen.value = false;
-  if (item.lens === 'PRO') await router.push('/pro');
-  else if (item.lens === 'SOCIAL') await router.push('/social');
-  else if (item.lens === 'DATE') await router.push('/dating');
+
+  if (item.type === 'CHAT_MESSAGE' && item.referenceId) {
+    await router.push({
+      name: getChatRouteNameForLens(item.lens),
+      params: { id: item.referenceId },
+    });
+    return;
+  }
+
+  if (item.type === 'DAILY_QUESTION_LIKE') {
+    dailyQuestionStore.openModal(item.lens);
+    return;
+  }
+
+  await router.push({ name: LENS_CONFIG[item.lens].routeName });
 };
 
 const markAllBackendRead = async () => {
-  if (!localStorage.getItem('token')) return;
-  await Promise.all(
-    (['PRO', 'SOCIAL', 'DATE'] as const)
-      .filter((l) => backendUnread.value[l] > 0)
-      .map((l) => api.post(`/api/notifications/mark-read/${l}`))
-  );
-  backendUnread.value = { DATE: 0, SOCIAL: 0, PRO: 0 };
-  notificationsList.value.forEach((n) => { n.isRead = true; });
+  await notificationStore.markAllRead();
+};
+
+const formatNotificationTime = (iso: string): string => {
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return '';
+  const diffMin = Math.max(0, Math.floor((Date.now() - ms) / 60_000));
+  if (diffMin < 1) return 'Just now';
+  if (diffMin < 60) return `${diffMin}m ago`;
+  const diffHours = Math.floor(diffMin / 60);
+  if (diffHours < 24) return `${diffHours}h ago`;
+  return `${Math.floor(diffHours / 24)}d ago`;
 };
 
 const getLensBadgeCount = (lens: ChatLens): number => {
   const unread = chatStore.getTotalUnreadMessages(lens);
-  const extra = (props.extraNotifications[lens] ?? 0) + (backendUnread.value[lens] ?? 0);
+  const extra = props.extraNotifications[lens] ?? 0;
   const total = (Number.isFinite(unread) ? unread : 0) + (Number.isFinite(extra) ? extra : 0);
   return Math.max(0, Math.floor(total));
 };
@@ -226,24 +213,6 @@ const lenses = computed(() =>
     };
   })
 );
-
-const getLensAriaLabel = (lens: {
-  label: string;
-  notifications: number;
-  hasCall: boolean;
-}): string => {
-  const parts = [`${lens.label} workspace`];
-
-  if (lens.notifications > 0) {
-    parts.push(`${lens.notifications} unread`);
-  }
-
-  if (lens.hasCall) {
-    parts.push('call in progress');
-  }
-
-  return parts.join(' · ');
-};
 
 const switchLens = (lensId: ChatLens) => {
   const targetRoute = LENS_CONFIG[lensId].routeName;
@@ -302,6 +271,7 @@ watch(
     if (nextStatus === 'connected' && prevStatus && prevStatus !== 'connected') {
       avatarFailed.value = false;
       syncCachedAvatarError();
+      void notificationStore.fetchUnreadCounts();
     }
   }
 );
@@ -553,6 +523,10 @@ const scheduleMeasure = () => {
 
 const handleWindowResize = () => scheduleMeasure();
 
+const handleWindowFocus = () => {
+  void notificationStore.fetchUnreadCounts();
+};
+
 watch(activeLens, () => {
   nextTick(scheduleMeasure);
 });
@@ -597,6 +571,7 @@ watch(
 onMounted(() => {
   if (typeof window !== 'undefined') {
     window.addEventListener('scroll', handleScroll, { passive: true });
+    window.addEventListener('focus', handleWindowFocus);
   }
 
   if (typeof ResizeObserver !== 'undefined' && desktopNavRef.value) {
@@ -609,11 +584,8 @@ onMounted(() => {
 
   syncCachedAvatarError();
   nextTick(measurePillNow);
-  fetchBackendNotifications();
-  notifPollTimer = setInterval(fetchBackendNotifications, 8000);
-  if (typeof window !== 'undefined') {
-    window.addEventListener('focus', fetchBackendNotifications);
-  }
+  void notificationStore.fetchUnreadCounts();
+
   if (typeof document !== 'undefined') {
     document.addEventListener('click', handleNotificationsOutsideClick);
   }
@@ -632,18 +604,9 @@ onUnmounted(() => {
   desktopBtnRefs.clear();
   detachDropdownListeners();
   cancelTransitionEnable();
-  if (notifPollTimer) {
-    clearInterval(notifPollTimer);
-    notifPollTimer = null;
-  }
-  if (typeof window !== 'undefined') {
-    window.removeEventListener('focus', fetchBackendNotifications);
-  }
-  if (typeof document !== 'undefined') {
-    document.removeEventListener('click', handleNotificationsOutsideClick);
-  }
 
   if (typeof window !== 'undefined') {
+    window.removeEventListener('focus', handleWindowFocus);
     window.removeEventListener('scroll', handleScroll);
     if (usingWindowResize) {
       window.removeEventListener('resize', handleWindowResize);
@@ -657,6 +620,9 @@ onUnmounted(() => {
       window.cancelAnimationFrame(scrollRafId);
       scrollRafId = null;
     }
+  }
+  if (typeof document !== 'undefined') {
+    document.removeEventListener('click', handleNotificationsOutsideClick);
   }
   if (navResizeObserver) {
     navResizeObserver.disconnect();
@@ -717,7 +683,7 @@ onUnmounted(() => {
         :ref="(el) => setDesktopBtnRef(lens.id, el)"
         type="button"
         @click="switchLens(lens.id)"
-        :aria-label="getLensAriaLabel(lens)"
+        :aria-label="lens.ariaLabel"
         :aria-current="activeLens === lens.id ? 'page' : undefined"
         class="relative z-10 px-6 py-2 rounded-full text-sm font-bold transition-colors duration-200 motion-reduce:transition-none outline-none focus-visible:ring-2 focus-visible:ring-slate-400 focus-visible:ring-offset-2 focus-visible:ring-offset-slate-950 cursor-pointer"
         :class="
@@ -776,12 +742,14 @@ onUnmounted(() => {
           type="button"
           @click="toggleNotificationsDropdown"
           aria-label="Notifications"
-          class="relative w-10 h-10 rounded-full bg-slate-900/80 border border-white/10 hover:border-indigo-400/50 text-slate-300 hover:text-white flex items-center justify-center transition-all cursor-pointer outline-none"
+          :aria-expanded="isNotificationsOpen"
+          class="relative w-10 h-10 rounded-full bg-slate-900/80 border border-white/10 hover:border-indigo-400/50 text-slate-300 hover:text-white flex items-center justify-center transition-all cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-offset-slate-950"
+          :class="activeTheme.focusVisibleRing"
         >
-          <Bell :size="18" />
+          <Bell :size="18" aria-hidden="true" />
           <span
             v-if="totalBackendUnread > 0"
-            class="absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 flex items-center justify-center rounded-full bg-rose-500 border-2 border-slate-950 text-[9px] font-bold text-white"
+            class="absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 flex items-center justify-center rounded-full bg-rose-500 border-2 border-slate-950 text-[9px] font-bold tabular-nums text-white"
           >
             {{ totalBackendUnread > 99 ? '99+' : totalBackendUnread }}
           </span>
@@ -792,19 +760,21 @@ onUnmounted(() => {
           class="absolute right-0 top-12 w-80 sm:w-96 bg-slate-900 border border-white/10 rounded-2xl shadow-2xl overflow-hidden z-50 flex flex-col max-h-[70vh]"
         >
           <div class="px-4 py-3 border-b border-white/10 flex items-center justify-between bg-slate-950/50">
-            <span class="text-sm font-bold text-white">Notificări ({{ totalBackendUnread }})</span>
+            <span class="text-sm font-bold text-white">
+              Notifications ({{ totalBackendUnread }})
+            </span>
             <button
               v-if="totalBackendUnread > 0"
               type="button"
               @click="markAllBackendRead"
               class="flex items-center gap-1 text-[11px] font-semibold text-indigo-400 hover:text-indigo-300 cursor-pointer"
             >
-              <CheckCheck :size="14" /> Marchează citite
+              <CheckCheck :size="14" aria-hidden="true" /> Mark all read
             </button>
           </div>
           <div class="overflow-y-auto divide-y divide-white/5">
             <div v-if="isLoadingNotifications" class="p-6 text-center text-xs text-slate-400">
-              Se încarcă...
+              Loading notifications...
             </div>
             <button
               v-else-if="notificationsList.length > 0"
@@ -812,19 +782,29 @@ onUnmounted(() => {
               :key="item.id"
               type="button"
               @click="handleNotificationClick(item)"
-              class="w-full text-left px-4 py-3 hover:bg-white/5 flex items-start gap-2.5 cursor-pointer"
+              class="w-full text-left px-4 py-3 hover:bg-white/5 flex items-start gap-2.5 cursor-pointer transition-colors"
               :class="!item.isRead ? 'bg-indigo-500/[0.07]' : ''"
             >
-              <span class="px-1.5 py-0.5 rounded text-[9px] font-bold bg-indigo-500/20 text-indigo-300 shrink-0">
+              <span
+                class="px-1.5 py-0.5 rounded text-[9px] font-bold border shrink-0 mt-0.5"
+                :class="LENS_CONFIG[item.lens].badgeClass"
+              >
                 {{ item.lens }}
               </span>
               <div class="flex-1 min-w-0">
-                <p class="text-xs font-semibold text-white truncate">{{ item.title }}</p>
-                <p class="text-[11px] text-slate-400 line-clamp-2">{{ item.body }}</p>
+                <div class="flex items-center justify-between gap-2">
+                  <p class="text-xs font-semibold text-white truncate">{{ item.title }}</p>
+                  <span class="text-[10px] text-slate-500 shrink-0 tabular-nums">
+                    {{ formatNotificationTime(item.createdAt) }}
+                  </span>
+                </div>
+                <p class="text-[11px] text-slate-400 line-clamp-2 mt-0.5">{{ item.body }}</p>
               </div>
-              <Check v-if="item.isRead" :size="12" class="text-slate-600 shrink-0 mt-1" />
+              <Check v-if="item.isRead" :size="12" class="text-slate-600 shrink-0 mt-1" aria-hidden="true" />
             </button>
-            <div v-else class="p-6 text-center text-xs text-slate-400">Nicio notificare încă.</div>
+            <div v-else class="p-6 text-center text-xs text-slate-400">
+              No notifications yet.
+            </div>
           </div>
         </div>
       </div>
@@ -946,7 +926,7 @@ onUnmounted(() => {
             type="button"
             :tabindex="showMobileNav ? 0 : -1"
             @click="switchLens(lens.id)"
-            :aria-label="getLensAriaLabel(lens)"
+            :aria-label="lens.ariaLabel"
             :aria-current="activeLens === lens.id ? 'page' : undefined"
             class="relative min-w-[44px] min-h-[44px] flex flex-col items-center justify-center gap-0.5 rounded-full outline-none focus-visible:ring-2 focus-visible:ring-slate-400 group cursor-pointer"
           >

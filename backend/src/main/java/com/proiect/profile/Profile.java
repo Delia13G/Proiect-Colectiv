@@ -59,8 +59,20 @@ public class Profile extends PanacheEntityBase {
     @Column(name = "domain", length = 100)
     public String domain;
 
+    @Column(name = "avatar_override_url", length = 500)
+    public String avatarOverrideUrl;
+
+    @Column(name = "availability", length = 50)
+    public String availability;
+
     @Column(name = "available_for_internship", nullable = false)
     public boolean availableForInternship = false;
+
+    @Column(name = "looking_for", length = 50)
+    public String lookingFor;
+
+    @Column(name = "show_university", nullable = false)
+    public boolean showUniversity = true;
 
     @Column(name = "is_paused", nullable = false)
     public boolean isPaused = false;

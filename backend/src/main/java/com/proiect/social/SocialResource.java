@@ -1,6 +1,12 @@
 package com.proiect.social;
 
+import java.util.List;
+
+import org.eclipse.microprofile.openapi.annotations.security.SecurityRequirement;
+import org.eclipse.microprofile.openapi.annotations.tags.Tag;
+
 import com.proiect.common.CurrentUserService;
+
 import io.quarkus.security.Authenticated;
 import jakarta.inject.Inject;
 import jakarta.ws.rs.Consumes;
@@ -14,9 +20,6 @@ import jakarta.ws.rs.Produces;
 import jakarta.ws.rs.QueryParam;
 import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response;
-import org.eclipse.microprofile.openapi.annotations.security.SecurityRequirement;
-import org.eclipse.microprofile.openapi.annotations.tags.Tag;
-import java.util.List;
 
 @Path("/api/social")
 @Tag(name = "Social")
@@ -61,6 +64,7 @@ public class SocialResource {
 
     @POST
     @Path("/waves/{targetUserId}")
+    @Consumes(MediaType.WILDCARD)
     public Response waveUser(@PathParam("targetUserId") Long targetUserId) {
         Long currentUserId = currentUserService.requireCurrentUserId();
         socialService.waveUser(currentUserId, targetUserId);
@@ -69,6 +73,7 @@ public class SocialResource {
 
     @DELETE
     @Path("/waves/{targetUserId}")
+    @Consumes(MediaType.WILDCARD)
     public Response unwaveUser(@PathParam("targetUserId") Long targetUserId) {
         Long currentUserId = currentUserService.requireCurrentUserId();
         socialService.unwaveUser(currentUserId, targetUserId);
@@ -85,6 +90,7 @@ public class SocialResource {
 
     @POST
     @Path("/bookmarks/{targetUserId}")
+    @Consumes(MediaType.WILDCARD)
     public Response bookmarkUser(@PathParam("targetUserId") Long targetUserId) {
         Long currentUserId = currentUserService.requireCurrentUserId();
         socialService.bookmarkUser(currentUserId, targetUserId);
@@ -93,6 +99,7 @@ public class SocialResource {
 
     @DELETE
     @Path("/bookmarks/{targetUserId}")
+    @Consumes(MediaType.WILDCARD)
     public Response unbookmarkUser(@PathParam("targetUserId") Long targetUserId) {
         Long currentUserId = currentUserService.requireCurrentUserId();
         socialService.unbookmarkUser(currentUserId, targetUserId);
@@ -137,6 +144,7 @@ public class SocialResource {
 
     @DELETE
     @Path("/squads/{id}")
+    @Consumes(MediaType.WILDCARD)
     public Response deleteSquad(@PathParam("id") Long id) {
         Long currentUserId = currentUserService.requireCurrentUserId();
         socialService.deleteSquad(currentUserId, id);
@@ -145,6 +153,7 @@ public class SocialResource {
 
     @POST
     @Path("/squads/{id}/join")
+    @Consumes(MediaType.WILDCARD)
     public Response joinSquad(@PathParam("id") Long id) {
         Long currentUserId = currentUserService.requireCurrentUserId();
         socialService.joinSquad(currentUserId, id);
@@ -153,6 +162,7 @@ public class SocialResource {
 
     @POST
     @Path("/squads/{id}/leave")
+    @Consumes(MediaType.WILDCARD)
     public Response leaveSquad(@PathParam("id") Long id) {
         Long currentUserId = currentUserService.requireCurrentUserId();
         socialService.leaveSquad(currentUserId, id);

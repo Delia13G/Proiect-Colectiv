@@ -1,5 +1,7 @@
 import { defineStore } from 'pinia';
 import { ref, computed, watch } from 'vue';
+import { getApiErrorMessage } from '../services/api';
+import { socialService, type BackendSocialProfileDto } from '../services/socialService';
 import { foldText } from '../utils/text';
 
 export interface SocialProfile {
@@ -32,9 +34,9 @@ const MAX_ALLOWED_AGE = 99;
 
 const DEFAULT_FILTERS: Readonly<SocialFilters> = {
   search: '',
-  ageRange: [18, 26],
-  maxDistanceKm: 15,
-  verifiedOnly: true,
+  ageRange: [18, 30],
+  maxDistanceKm: 50,
+  verifiedOnly: false,
   onlineOnly: false,
   selectedFaculty: 'ALL',
   selectedInterest: 'ALL',
@@ -51,126 +53,38 @@ const createDefaultFilters = (): SocialFilters => ({
   ageRange: [DEFAULT_FILTERS.ageRange[0], DEFAULT_FILTERS.ageRange[1]],
 });
 
+const mapBackendSocialProfile = (dto: BackendSocialProfileDto): SocialProfile => {
+  const fullName = [dto.firstName, dto.lastName]
+    .filter((p): p is string => Boolean(p && p.trim()))
+    .join(' ')
+    .trim();
+
+  return {
+    id: dto.id,
+    name: fullName || dto.username,
+    age: dto.age ?? 20,
+    distanceKm: dto.distanceKm ?? 0,
+    avatar: dto.avatarUrl ?? '',
+    faculties: dto.faculties?.length ? dto.faculties : dto.university ? [dto.university] : [],
+    isVerified: Boolean(dto.isVerified),
+    isOnline: Boolean(dto.isOnline),
+    vibe: dto.vibe ?? dto.bio ?? '',
+    interests: dto.interests ?? [],
+    roleLabel: dto.roleLabel ?? dto.university ?? 'Student',
+  };
+};
+
 export const useSocialExploreStore = defineStore('socialExplore', () => {
   const isLoading = ref<boolean>(false);
+  const hasLoaded = ref<boolean>(false);
   const error = ref<string | null>(null);
 
-  const profiles = ref<SocialProfile[]>([
-    {
-      id: 101,
-      name: 'Andreea',
-      age: 21,
-      distanceKm: 2.4,
-      avatar:
-        'https://images.unsplash.com/photo-1524504388940-b1c1722653e1?auto=format&fit=crop&w=800&q=80',
-      faculties: ['UBB', 'UTCN'],
-      isVerified: true,
-      isOnline: true,
-      vibe: 'Looking for study buddies & coffee before exam week',
-      interests: ['UI/UX', 'Coffee', 'Hackathons'],
-      roleLabel: 'CS & Design',
-    },
-    {
-      id: 102,
-      name: 'Vlad',
-      age: 22,
-      distanceKm: 4.1,
-      avatar:
-        'https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?auto=format&fit=crop&w=800&q=80',
-      faculties: ['FMI', 'UTCN'],
-      isVerified: true,
-      isOnline: true,
-      vibe: 'Building full-stack apps & down for evening boardgames',
-      interests: ['TypeScript', 'Boardgames', 'Startups'],
-      roleLabel: 'Software Eng',
-    },
-    {
-      id: 103,
-      name: 'Elena',
-      age: 20,
-      distanceKm: 1.8,
-      avatar:
-        'https://images.unsplash.com/photo-1494790108377-be9c29b29330?auto=format&fit=crop&w=800&q=80',
-      faculties: ['UBB', 'UMF'],
-      isVerified: true,
-      isOnline: false,
-      vibe: 'Central Park walks, photography & new cafés in Cluj',
-      interests: ['Photography', 'Running', 'Matcha'],
-      roleLabel: 'Med & Psych',
-    },
-    {
-      id: 104,
-      name: 'Mihai',
-      age: 23,
-      distanceKm: 6.5,
-      avatar:
-        'https://images.unsplash.com/photo-1500648767791-00dcc994a43e?auto=format&fit=crop&w=800&q=80',
-      faculties: ['UTCN'],
-      isVerified: true,
-      isOnline: true,
-      vibe: '5K runs at Cetățuie and weekend coding sprints',
-      interests: ['Running', 'Linux', 'Music'],
-      roleLabel: 'Robotics',
-    },
-    {
-      id: 105,
-      name: 'Daria',
-      age: 19,
-      distanceKm: 3.2,
-      avatar:
-        'https://images.unsplash.com/photo-1534528741775-53994a69daeb?auto=format&fit=crop&w=800&q=80',
-      faculties: ['UBB'],
-      isVerified: true,
-      isOnline: true,
-      vibe: 'First-year explorer looking for friends & study sessions',
-      interests: ['Books', 'Cinema', 'Coffee'],
-      roleLabel: 'Data Science',
-    },
-    {
-      id: 106,
-      name: 'Radu',
-      age: 24,
-      distanceKm: 8.7,
-      avatar:
-        'https://images.unsplash.com/photo-1519085360753-af0119f7cbe7?auto=format&fit=crop&w=800&q=80',
-      faculties: ['FMI'],
-      isVerified: false,
-      isOnline: false,
-      vibe: 'Algorithms, chess matches, and synthwave playlists',
-      interests: ['Chess', 'Algorithms', 'Gaming'],
-      roleLabel: 'Master CS',
-    },
-    {
-      id: 107,
-      name: 'Mara',
-      age: 21,
-      distanceKm: 5.0,
-      avatar:
-        'https://images.unsplash.com/photo-1517841905240-472988babdf9?auto=format&fit=crop&w=800&q=80',
-      faculties: ['UTCN', 'UBB'],
-      isVerified: true,
-      isOnline: true,
-      vibe: 'Architecture sketches, thrift shopping & indie gigs',
-      interests: ['Design', 'Art', 'Indie'],
-      roleLabel: 'Architecture',
-    },
-    {
-      id: 108,
-      name: 'Alexandru',
-      age: 25,
-      distanceKm: 12.3,
-      avatar:
-        'https://images.unsplash.com/photo-1506794778202-cad84cf45f1d?auto=format&fit=crop&w=800&q=80',
-      faculties: ['UMF'],
-      isVerified: true,
-      isOnline: false,
-      vibe: 'Late library grind + post-shift espresso runs',
-      interests: ['Fitness', 'Coffee', 'Podcasts'],
-      roleLabel: 'Resident Med',
-    },
-  ]);
-
+  const profiles = ref<SocialProfile[]>([]);
   const filters = ref<SocialFilters>(createDefaultFilters());
+  const wavedIds = ref<number[]>([]);
+  const savedIds = ref<number[]>([]);
+
+  let fetchSeq = 0;
 
   const setAgeRange = (rawMin: number, rawMax: number) => {
     const safeMin = clampAge(rawMin, DEFAULT_FILTERS.ageRange[0]);
@@ -189,7 +103,10 @@ export const useSocialExploreStore = defineStore('socialExplore', () => {
         if (rawMin !== oldMin) {
           filters.value.ageRange = [safeMax, safeMax];
         } else if (rawMax !== oldMax) {
-          const anchor = clampAge(oldMin ?? DEFAULT_FILTERS.ageRange[0], DEFAULT_FILTERS.ageRange[0]);
+          const anchor = clampAge(
+            oldMin ?? DEFAULT_FILTERS.ageRange[0],
+            DEFAULT_FILTERS.ageRange[0]
+          );
           filters.value.ageRange = [anchor, anchor];
         } else {
           filters.value.ageRange = [safeMax, safeMin];
@@ -202,9 +119,6 @@ export const useSocialExploreStore = defineStore('socialExplore', () => {
       }
     }
   );
-
-  const wavedIds = ref<number[]>([]);
-  const savedIds = ref<number[]>([]);
 
   const wavedIdSet = computed(() => new Set(wavedIds.value));
   const savedIdSet = computed(() => new Set(savedIds.value));
@@ -307,28 +221,95 @@ export const useSocialExploreStore = defineStore('socialExplore', () => {
     return list;
   });
 
+  const fetchProfiles = async (force = false): Promise<void> => {
+    if (!force && (isLoading.value || hasLoaded.value)) return;
+
+    const seq = ++fetchSeq;
+    isLoading.value = true;
+    error.value = null;
+
+    try {
+      const dtos = await socialService.explore();
+      if (seq !== fetchSeq) return;
+
+      profiles.value = dtos.map(mapBackendSocialProfile);
+      wavedIds.value = dtos.filter((d) => d.isWaved).map((d) => d.id);
+      savedIds.value = dtos.filter((d) => d.isSaved).map((d) => d.id);
+      hasLoaded.value = true;
+    } catch (err) {
+      if (seq !== fetchSeq) return;
+      error.value = getApiErrorMessage(err, 'Could not load social feed.');
+    } finally {
+      if (seq === fetchSeq) {
+        isLoading.value = false;
+      }
+    }
+  };
+
   const resetFilters = () => {
     filters.value = createDefaultFilters();
   };
 
-  const toggleWave = (id: number) => {
-    if (wavedIdSet.value.has(id)) {
+  const toggleWave = async (id: number) => {
+    const currentlyWaved = wavedIdSet.value.has(id);
+    if (currentlyWaved) {
       wavedIds.value = wavedIds.value.filter((item) => item !== id);
     } else {
       wavedIds.value = [...wavedIds.value, id];
     }
+
+    try {
+      if (currentlyWaved) {
+        await socialService.unwave(id);
+      } else {
+        await socialService.wave(id);
+      }
+    } catch {
+      if (currentlyWaved) {
+        wavedIds.value = [...wavedIds.value, id];
+      } else {
+        wavedIds.value = wavedIds.value.filter((item) => item !== id);
+      }
+    }
   };
 
-  const toggleSaved = (id: number) => {
-    if (savedIdSet.value.has(id)) {
+  const toggleSaved = async (id: number) => {
+    const currentlySaved = savedIdSet.value.has(id);
+    if (currentlySaved) {
       savedIds.value = savedIds.value.filter((item) => item !== id);
     } else {
       savedIds.value = [...savedIds.value, id];
     }
+
+    try {
+      if (currentlySaved) {
+        await socialService.unbookmark(id);
+      } else {
+        await socialService.bookmark(id);
+      }
+    } catch {
+      if (currentlySaved) {
+        savedIds.value = [...savedIds.value, id];
+      } else {
+        savedIds.value = savedIds.value.filter((item) => item !== id);
+      }
+    }
+  };
+
+  const resetState = () => {
+    fetchSeq += 1;
+    isLoading.value = false;
+    hasLoaded.value = false;
+    error.value = null;
+    profiles.value = [];
+    wavedIds.value = [];
+    savedIds.value = [];
+    filters.value = createDefaultFilters();
   };
 
   return {
     isLoading,
+    hasLoaded,
     error,
     profiles,
     filters,
@@ -342,9 +323,11 @@ export const useSocialExploreStore = defineStore('socialExplore', () => {
     filteredProfiles,
     isWaved,
     isSaved,
+    fetchProfiles,
     setAgeRange,
     resetFilters,
     toggleWave,
     toggleSaved,
+    resetState,
   };
 });

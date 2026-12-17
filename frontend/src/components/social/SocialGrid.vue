@@ -167,10 +167,10 @@ const closeProfileModal = (restoreFocus = true) => {
   }
 };
 
-const handleMessagePerson = (person: SocialProfile) => {
+const handleMessagePerson = async (person: SocialProfile) => {
   closeProfileModal(false);
 
-  const targetChatId = chatStore.openOrCreateFromSocialChat({
+  const targetChatId = await chatStore.openOrCreateFromSocialChat({
     id: person.id,
     name: person.name,
     avatar: person.avatar,
@@ -178,7 +178,9 @@ const handleMessagePerson = (person: SocialProfile) => {
     isGroup: false,
   });
 
-  void router.push({ name: 'social-chats', params: { id: String(targetChatId) } });
+  if (!isUnmounted && targetChatId !== null) {
+    void router.push({ name: 'social-chats', params: { id: String(targetChatId) } });
+  }
 };
 
 onUnmounted(() => {
