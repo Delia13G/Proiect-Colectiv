@@ -47,10 +47,14 @@ export const sanitizeRedirectPath = (raw: unknown): string | null => {
 
   const trimmed = value.trim();
   if (
-    !trimmed.startsWith('/') ||
-    trimmed.startsWith('//') ||
-    trimmed.startsWith('/\\') ||
-    /[\u0000-\u001F\u007F]/.test(trimmed)
+    trimmed === '/login' ||
+    trimmed.startsWith('/login?') ||
+    trimmed === '/register' ||
+    trimmed.startsWith('/register?') ||
+    trimmed === '/forgot-password' ||
+    trimmed.startsWith('/forgot-password?') ||
+    trimmed === '/reset-password' ||
+    trimmed.startsWith('/reset-password?')
   ) {
     return null;
   }
@@ -110,6 +114,30 @@ const router = createRouter({
       name: 'register',
       component: () => import('../views/RegisterView.vue'),
       meta: { title: 'Create account', hideLayout: true, guestOnly: true },
+    },
+    {
+      path: '/forgot-password',
+      name: 'forgot-password',
+      component: () => import('../views/ForgotPasswordView.vue'),
+      meta: { title: 'Reset password', hideLayout: true, guestOnly: true },
+    },
+    {
+      path: '/reset-password',
+      name: 'reset-password',
+      component: () => import('../views/ResetPasswordView.vue'),
+      meta: { title: 'Choose new password', hideLayout: true, guestOnly: true },
+    },
+    {
+      path: '/terms',
+      name: 'terms',
+      component: () => import('../views/TermsView.vue'),
+      meta: { title: 'Terms of Service', hideLayout: true },
+    },
+    {
+      path: '/privacy',
+      name: 'privacy',
+      component: () => import('../views/PrivacyView.vue'),
+      meta: { title: 'Privacy Policy', hideLayout: true },
     },
     {
       path: '/dating',
@@ -191,7 +219,7 @@ const router = createRouter({
     },
     {
       path: '/:pathMatch(.*)*',
-      redirect: { name: 'login' },
+      redirect: () => ({ name: 'login' }),
     },
   ],
 });
