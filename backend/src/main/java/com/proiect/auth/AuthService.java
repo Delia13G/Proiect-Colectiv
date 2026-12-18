@@ -1,18 +1,5 @@
 package com.proiect.auth;
 
-import com.proiect.common.LensType;
-import com.proiect.common.PresenceStatus;
-import com.proiect.dating.DatingPreference;
-import com.proiect.profile.Lens;
-import com.proiect.profile.Profile;
-import com.proiect.profile.User;
-import io.quarkus.elytron.security.common.BcryptUtil;
-import io.smallrye.jwt.build.Jwt;
-import jakarta.enterprise.context.ApplicationScoped;
-import jakarta.transaction.Transactional;
-import jakarta.ws.rs.BadRequestException;
-import jakarta.ws.rs.WebApplicationException;
-import jakarta.ws.rs.core.Response;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -26,8 +13,25 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.regex.Pattern;
+
 import org.eclipse.microprofile.config.inject.ConfigProperty;
 import org.jboss.logging.Logger;
+
+import com.proiect.common.LensType;
+import com.proiect.common.PresenceStatus;
+import com.proiect.dating.DatingPreference;
+import com.proiect.profile.Lens;
+import com.proiect.profile.Profile;
+import com.proiect.profile.User;
+
+import io.quarkus.elytron.security.common.BcryptUtil;
+import io.quarkus.runtime.LaunchMode;
+import io.smallrye.jwt.build.Jwt;
+import jakarta.enterprise.context.ApplicationScoped;
+import jakarta.transaction.Transactional;
+import jakarta.ws.rs.BadRequestException;
+import jakarta.ws.rs.WebApplicationException;
+import jakarta.ws.rs.core.Response;
 
 @ApplicationScoped
 public class AuthService {
@@ -55,6 +59,8 @@ public class AuthService {
 
     @ConfigProperty(name = "mp.jwt.verify.issuer", defaultValue = "https://cliq.com/issuer")
     String jwtIssuer;
+    @ConfigProperty(name = "app.frontend.base-url", defaultValue = "http://127.0.0.1:5173")
+    String frontendBaseUrl;
 
     public boolean isAcademicDomain(String email) {
         if (email == null || email.isBlank()) {
@@ -275,6 +281,10 @@ public class AuthService {
         resetToken.persist();
 
         LOG.infof("Password reset requested for userId=%d (token valid until %s)", user.id, resetToken.expiresAt);
+        if (LaunchMode.current() == LaunchMode.DEVELOPMENT) {
+            LOG.infof("[DEV ONLY] Password reset link for %s: %s/reset-password?token=%s",
+            normalizedEmail, frontendBaseUrl, rawToken);
+        }
         return Optional.of(rawToken);
     }
 
