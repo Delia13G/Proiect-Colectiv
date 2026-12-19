@@ -43,6 +43,12 @@ public class ChatService implements ChatProvisioningService {
     private static final int DEFAULT_PAGE_SIZE = 50;
     private static final int MAX_PAGE_SIZE = 100;
     private static final int MAX_ATTACHMENTS_PER_MESSAGE = 10;
+    private static final Set<String> ALLOWED_CALL_SIGNAL_TYPES = Set.of(
+        "CALL_OFFER",
+        "CALL_ANSWER",
+        "ICE_CANDIDATE",
+        "CALL_END"
+    );
 
     @Inject
     RealtimeEventBus realtimeEventBus;
@@ -1124,6 +1130,76 @@ public class ChatService implements ChatProvisioningService {
                 "userName", senderRow.user.displayName(),
                 "isTyping", isTyping
             )
+        );
+    }
+
+    @Transactional
+    public void relayCallSignal(
+        Long senderId,
+        Long chatId,
+        String signalType,
+        Long targetUserId,
+        String mode,
+        Object signalPayload
+    ) {
+        if (senderId == null || chatId == null || signalType == null) {
+            return;
+        }
+        String normalizedType = signalType.trim().toUpperCase(Locale.ROOT);
+        if (!ALLOWED_CALL_SIGNAL_TYPES.contains(normalizedType)) {
+            return;
+        }
+        ConversationParticipant senderRow = ConversationParticipant
+            .find("conversation.id = ?1 and user.id = ?2", chatId, senderId)
+            .firstResult();
+        if (senderRow == null) {
+            return;
+        }
+
+        List<Long> recipientIds;
+        if (targetUserId != null) {
+            if (targetUserId.equals(senderId)) {
+                return;
+            }
+            ConversationParticipant targetRow = ConversationParticipant
+                .find("conversation.id = ?1 and user.id = ?2", chatId, targetUserId)
+                .firstResult();
+            if (targetRow == null || isBlockedBetween(senderId, targetUserId)) {
+                return;
+            }
+            recipientIds = List.of(targetUserId);
+        } else {
+            recipientIds = getParticipantUserIds(chatId).stream()
+                .filter(id -> !id.equals(senderId) && !isBlockedBetween(senderId, id))
+                .toList();
+        }
+
+        if (recipientIds.isEmpty()) {
+            return;
+        }
+
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("senderId", senderId);
+        payload.put("senderName", senderRow.user.displayName());
+        if (targetUserId != null) {
+            payload.put("targetUserId", targetUserId);
+        }
+        if (mode != null && !mode.isBlank()) {
+            String normalizedMode = mode.trim().toLowerCase(Locale.ROOT);
+            if ("voice".equals(normalizedMode) || "video".equals(normalizedMode)) {
+                payload.put("mode", normalizedMode);
+            }
+        }
+        if (signalPayload != null) {
+            payload.put("signal", signalPayload);
+        }
+
+        realtimeEventBus.publishToUsers(
+            recipientIds,
+            normalizedType,
+            senderRow.conversation.lens,
+            chatId,
+            payload
         );
     }
 
