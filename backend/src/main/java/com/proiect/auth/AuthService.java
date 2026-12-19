@@ -9,6 +9,7 @@ import com.proiect.profile.User;
 import io.quarkus.elytron.security.common.BcryptUtil;
 import io.quarkus.mailer.Mail;
 import io.quarkus.mailer.Mailer;
+import io.quarkus.runtime.LaunchMode;
 import io.smallrye.jwt.build.Jwt;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
@@ -29,6 +30,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.regex.Pattern;
+
 import org.eclipse.microprofile.config.inject.ConfigProperty;
 import org.jboss.logging.Logger;
 
@@ -284,6 +286,10 @@ public class AuthService {
         resetToken.persist();
 
         LOG.infof("Password reset requested for userId=%d (token valid until %s)", user.id, resetToken.expiresAt);
+        if (LaunchMode.current() == LaunchMode.DEVELOPMENT) {
+            LOG.infof("[DEV ONLY] Password reset link for %s: %s/reset-password?token=%s",
+                normalizedEmail, frontendUrl, rawToken);
+        }
         sendPasswordResetEmail(user, rawToken);
         return Optional.of(rawToken);
     }
