@@ -4,6 +4,7 @@ import com.proiect.auth.AuthService;
 import com.proiect.common.LensType;
 import com.proiect.common.PresenceStatus;
 import com.proiect.dating.DatingPreference;
+import com.proiect.dating.UserBlock;
 import io.quarkus.panache.common.Sort;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
@@ -421,6 +422,47 @@ public class ProfileService {
     public List<LensDto> getLensesForUser(Long currentUserId) {
         List<Lens> lenses = Lens.list("profile.user.id", currentUserId);
         return lenses.stream().map(LensDto::from).toList();
+    }
+
+    public List<BlockedUserDto> listBlockedUsers(Long currentUserId) {
+        List<UserBlock> blocks = UserBlock.list("userId", Sort.descending("createdAt").and("id"), currentUserId);
+        List<BlockedUserDto> result = new ArrayList<>();
+        for (UserBlock block : blocks) {
+            User blockedUser = User.findById(block.blockedUserId);
+            if (blockedUser != null) {
+                result.add(BlockedUserDto.from(blockedUser, block.createdAt));
+            }
+        }
+        return result;
+    }
+
+    @Transactional
+    public void blockUser(Long currentUserId, Long targetUserId) {
+        if (targetUserId == null) {
+            throw new BadRequestException("Target userId is required.");
+        }
+        if (currentUserId.equals(targetUserId)) {
+            throw new BadRequestException("You cannot block yourself.");
+        }
+        User targetUser = User.findById(targetUserId);
+        if (targetUser == null) {
+            throw new NotFoundException("User not found.");
+        }
+        long existing = UserBlock.count("userId = ?1 and blockedUserId = ?2", currentUserId, targetUserId);
+        if (existing == 0) {
+            UserBlock block = new UserBlock();
+            block.userId = currentUserId;
+            block.blockedUserId = targetUserId;
+            block.persist();
+        }
+    }
+
+    @Transactional
+    public void unblockUser(Long currentUserId, Long targetUserId) {
+        if (targetUserId == null || currentUserId.equals(targetUserId)) {
+            throw new BadRequestException("Invalid target userId.");
+        }
+        UserBlock.delete("userId = ?1 and blockedUserId = ?2", currentUserId, targetUserId);
     }
 
     private ProfileDto toProfileDto(Profile profile, boolean hideUniversity) {
