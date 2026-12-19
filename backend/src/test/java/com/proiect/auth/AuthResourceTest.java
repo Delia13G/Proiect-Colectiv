@@ -17,6 +17,8 @@ import com.proiect.profile.Profile;
 import com.proiect.profile.ProfilePhoto;
 import com.proiect.profile.User;
 import com.proiect.testsupport.JwtTestKeyResource;
+import io.quarkus.mailer.Mail;
+import io.quarkus.mailer.MockMailbox;
 import io.quarkus.test.common.QuarkusTestResource;
 import io.quarkus.test.junit.QuarkusTest;
 import io.restassured.http.ContentType;
@@ -34,9 +36,13 @@ public class AuthResourceTest {
     @Inject
     AuthService authService;
 
+    @Inject
+    MockMailbox mailbox;
+
     @BeforeEach
     @Transactional
     public void cleanup() {
+        mailbox.clear();
         MediaAsset.deleteAll();
         PasswordResetToken.deleteAll();
         ProfilePhoto.deleteAll();
@@ -209,10 +215,29 @@ public class AuthResourceTest {
         .then()
             .statusCode(200);
 
+        assertEquals(0, mailbox.getTotalMessagesSent());
+
+        // Registered user receives password reset email via HTTP endpoint
+        given()
+            .contentType(ContentType.JSON)
+            .body(new ForgotPasswordRequest("RESET@EXAMPLE.COM"))
+        .when()
+            .post("/api/auth/forgot-password")
+        .then()
+            .statusCode(200);
+
+        List<Mail> sentToUser = mailbox.getMailsSentTo("reset@example.com");
+        assertEquals(1, sentToUser.size());
+        assertTrue(sentToUser.get(0).getText().contains("/reset-password?token="));
+
         // Generate real token via service for reset-password integration verification
         Optional<String> rawTokenOpt = authService.requestPasswordReset("RESET@EXAMPLE.COM");
         assertTrue(rawTokenOpt.isPresent());
         String rawToken = rawTokenOpt.get();
+
+        sentToUser = mailbox.getMailsSentTo("reset@example.com");
+        assertEquals(2, sentToUser.size());
+        assertTrue(sentToUser.get(1).getText().contains(rawToken));
 
         given()
             .contentType(ContentType.JSON)
