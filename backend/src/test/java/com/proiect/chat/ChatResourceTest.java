@@ -9,17 +9,26 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.proiect.auth.LoginRequest;
 import com.proiect.auth.RegisterRequest;
 import com.proiect.testsupport.JwtTestKeyResource;
 import io.quarkus.test.common.QuarkusTestResource;
 import io.quarkus.test.junit.QuarkusTest;
+import io.restassured.RestAssured;
 import io.restassured.http.ContentType;
 import jakarta.inject.Inject;
 import jakarta.persistence.EntityManager;
 import jakarta.transaction.Transactional;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.WebSocket;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.CompletionStage;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -465,5 +474,137 @@ public class ChatResourceTest {
         .then()
             .statusCode(200)
             .body("$", hasSize(0));
+    }
+
+    @Test
+    public void testWebSocketCallSignalingAuthorizationAndBlocking() throws Exception {
+        TestAccount alice = createAccount("alice_call", "Alice", "Call", "alice.call@example.com");
+        TestAccount bob = createAccount("bob_call", "Bob", "Call", "bob.call@example.com");
+        TestAccount outsider = createAccount("charlie_call", "Charlie", "Call", "charlie.call@example.com");
+
+        Number chatIdNum = given()
+            .header("Authorization", "Bearer " + alice.token())
+            .contentType(ContentType.JSON)
+            .body(Map.of("lens", "PRO", "targetUserId", bob.userId()))
+        .when()
+            .post("/api/chats/direct")
+        .then()
+            .statusCode(201)
+            .extract().path("chat.id");
+        Long chatId = chatIdNum.longValue();
+
+        HttpClient client = HttpClient.newHttpClient();
+        BlockingQueue<String> aliceQueue = new LinkedBlockingQueue<>();
+        BlockingQueue<String> bobQueue = new LinkedBlockingQueue<>();
+        BlockingQueue<String> outsiderQueue = new LinkedBlockingQueue<>();
+
+        WebSocket aliceWs = connectWs(client, alice.token(), aliceQueue);
+        WebSocket bobWs = connectWs(client, bob.token(), bobQueue);
+        WebSocket outsiderWs = connectWs(client, outsider.token(), outsiderQueue);
+
+        try {
+            assertTrue(pollUntilContains(aliceQueue, "CONNECTED").contains("CONNECTED"));
+            assertTrue(pollUntilContains(bobQueue, "CONNECTED").contains("CONNECTED"));
+            assertTrue(pollUntilContains(outsiderQueue, "CONNECTED").contains("CONNECTED"));
+
+            ObjectMapper mapper = new ObjectMapper();
+            String offerFrame = mapper.writeValueAsString(Map.of(
+                "type", "CALL_OFFER",
+                "chatId", chatId,
+                "targetUserId", bob.userId(),
+                "mode", "video",
+                "signal", Map.of("sdp", "offer-sdp-123")
+            ));
+            aliceWs.sendText(offerFrame, true).get(5, TimeUnit.SECONDS);
+
+            String bobEvent = pollUntilContains(bobQueue, "CALL_OFFER");
+            assertTrue(bobEvent.contains("\"eventType\":\"CALL_OFFER\""));
+            assertTrue(bobEvent.contains("\"mode\":\"video\""));
+            assertTrue(bobEvent.contains("offer-sdp-123"));
+
+            // Outsider never receives signaling frames
+            assertFalse(hasEventWithin(outsiderQueue, "CALL_OFFER", 300));
+
+            // Non-participant cannot relay signaling frames to Bob
+            String outsiderFrame = mapper.writeValueAsString(Map.of(
+                "type", "CALL_OFFER",
+                "chatId", chatId,
+                "targetUserId", bob.userId(),
+                "mode", "voice",
+                "signal", Map.of("sdp", "spoofed")
+            ));
+            outsiderWs.sendText(outsiderFrame, true).get(5, TimeUnit.SECONDS);
+            assertFalse(hasEventWithin(bobQueue, "spoofed", 300));
+
+            // Blocking prevents call signaling between participants
+            given()
+                .header("Authorization", "Bearer " + bob.token())
+            .when()
+                .post("/api/chats/" + chatId + "/block")
+            .then()
+                .statusCode(204);
+
+            String blockedFrame = mapper.writeValueAsString(Map.of(
+                "type", "CALL_OFFER",
+                "chatId", chatId,
+                "targetUserId", bob.userId(),
+                "mode", "video",
+                "signal", Map.of("sdp", "blocked-offer")
+            ));
+            aliceWs.sendText(blockedFrame, true).get(5, TimeUnit.SECONDS);
+            assertFalse(hasEventWithin(bobQueue, "blocked-offer", 300));
+        } finally {
+            aliceWs.sendClose(WebSocket.NORMAL_CLOSURE, "done");
+            bobWs.sendClose(WebSocket.NORMAL_CLOSURE, "done");
+            outsiderWs.sendClose(WebSocket.NORMAL_CLOSURE, "done");
+        }
+    }
+
+    private WebSocket connectWs(HttpClient client, String token, BlockingQueue<String> queue) throws Exception {
+        URI uri = URI.create("ws://localhost:" + RestAssured.port + "/ws/chat?token=" + token);
+        return client.newWebSocketBuilder()
+            .buildAsync(uri, new WebSocket.Listener() {
+                private final StringBuilder buffer = new StringBuilder();
+
+                @Override
+                public void onOpen(WebSocket webSocket) {
+                    webSocket.request(1);
+                }
+
+                @Override
+                public CompletionStage<?> onText(WebSocket webSocket, CharSequence data, boolean last) {
+                    buffer.append(data);
+                    if (last) {
+                        queue.offer(buffer.toString());
+                        buffer.setLength(0);
+                    }
+                    webSocket.request(1);
+                    return null;
+                }
+            })
+            .get(5, TimeUnit.SECONDS);
+    }
+
+    private String pollUntilContains(BlockingQueue<String> queue, String needle) throws InterruptedException {
+        long deadline = System.currentTimeMillis() + 5000;
+        while (System.currentTimeMillis() < deadline) {
+            String msg = queue.poll(250, TimeUnit.MILLISECONDS);
+            if (msg != null && msg.contains(needle)) {
+                return msg;
+            }
+        }
+        throw new AssertionError("Timed out waiting for WS event containing: " + needle);
+    }
+
+    private boolean hasEventWithin(BlockingQueue<String> queue, String needle, long timeoutMs)
+        throws InterruptedException {
+        long deadline = System.currentTimeMillis() + timeoutMs;
+        while (System.currentTimeMillis() < deadline) {
+            String msg = queue.poll(50, TimeUnit.MILLISECONDS);
+            if (msg != null && msg.contains(needle)) {
+                return true;
+            }
+        }
+        return false;
     }
 }
