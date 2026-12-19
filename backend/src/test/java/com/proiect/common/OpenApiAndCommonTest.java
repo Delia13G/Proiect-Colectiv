@@ -1,6 +1,7 @@
 package com.proiect.common;
 
 import static io.restassured.RestAssured.given;
+import static org.hamcrest.CoreMatchers.is;
 import static org.hamcrest.Matchers.containsString;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -47,6 +48,23 @@ public class OpenApiAndCommonTest {
             .get("/api/test")
         .then()
             .statusCode(200);
+    }
+
+    @Test
+    public void testHealthEndpointsAreUp() {
+        given()
+        .when()
+            .get("/q/health/live")
+        .then()
+            .statusCode(200)
+            .body("status", is("UP"));
+
+        given()
+        .when()
+            .get("/q/health/ready")
+        .then()
+            .statusCode(200)
+            .body("status", is("UP"));
     }
 
     @Test
