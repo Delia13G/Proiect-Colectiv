@@ -11,6 +11,7 @@ import com.proiect.auth.LoginRequest;
 import com.proiect.auth.PasswordResetToken;
 import com.proiect.auth.RegisterRequest;
 import com.proiect.dating.DatingPreference;
+import com.proiect.dating.UserBlock;
 import com.proiect.media.MediaAsset;
 import com.proiect.testsupport.JwtTestKeyResource;
 import io.quarkus.test.common.QuarkusTestResource;
@@ -29,6 +30,7 @@ public class ProfileAndLensResourceTest {
     @BeforeEach
     @Transactional
     public void cleanup() {
+        UserBlock.deleteAll();
         MediaAsset.deleteAll();
         PasswordResetToken.deleteAll();
         ProfilePhoto.deleteAll();
@@ -259,5 +261,88 @@ public class ProfileAndLensResourceTest {
         .then()
             .statusCode(200)
             .body("isPaused", is(true));
+    }
+
+    @Test
+    public void testUserBlockListEndpoints() {
+        given().when().get("/api/users/me/blocks").then().statusCode(401);
+        given().when().post("/api/users/blocks/1").then().statusCode(401);
+        given().when().delete("/api/users/blocks/1").then().statusCode(401);
+
+        TestAccount alice = createAndLogin("alice_blocker", "alice.blocker@example.com", null);
+        TestAccount bob = createAndLogin("bob_blocked", "bob.blocked@example.com", null);
+
+        given()
+            .header("Authorization", "Bearer " + alice.token())
+        .when()
+            .get("/api/users/me/blocks")
+        .then()
+            .statusCode(200)
+            .body("$", hasSize(0));
+
+        // Self-block rejected with 400
+        given()
+            .header("Authorization", "Bearer " + alice.token())
+        .when()
+            .post("/api/users/blocks/" + alice.userId())
+        .then()
+            .statusCode(400);
+
+        // Missing user returns 404
+        given()
+            .header("Authorization", "Bearer " + alice.token())
+        .when()
+            .post("/api/users/blocks/999999")
+        .then()
+            .statusCode(404);
+
+        // Block Bob (and verify idempotency)
+        given()
+            .header("Authorization", "Bearer " + alice.token())
+        .when()
+            .post("/api/users/blocks/" + bob.userId())
+        .then()
+            .statusCode(204);
+
+        given()
+            .header("Authorization", "Bearer " + alice.token())
+        .when()
+            .post("/api/users/blocks/" + bob.userId())
+        .then()
+            .statusCode(204);
+
+        given()
+            .header("Authorization", "Bearer " + alice.token())
+        .when()
+            .get("/api/users/me/blocks")
+        .then()
+            .statusCode(200)
+            .body("$", hasSize(1))
+            .body("[0].userId", is(bob.userId().intValue()))
+            .body("[0].username", is("bob_blocked"))
+            .body(not(containsString("passwordHash")));
+
+        // Unblock Bob (and verify idempotency)
+        given()
+            .header("Authorization", "Bearer " + alice.token())
+        .when()
+            .delete("/api/users/blocks/" + bob.userId())
+        .then()
+            .statusCode(204);
+
+        given()
+            .header("Authorization", "Bearer " + alice.token())
+        .when()
+            .delete("/api/users/blocks/" + bob.userId())
+        .then()
+            .statusCode(204);
+
+        given()
+            .header("Authorization", "Bearer " + alice.token())
+        .when()
+            .get("/api/users/me/blocks")
+        .then()
+            .statusCode(200)
+            .body("$", hasSize(0));
     }
 }

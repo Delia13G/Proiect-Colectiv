@@ -7,12 +7,16 @@ import io.quarkus.security.Authenticated;
 import jakarta.inject.Inject;
 import jakarta.ws.rs.BadRequestException;
 import jakarta.ws.rs.Consumes;
+import jakarta.ws.rs.DELETE;
 import jakarta.ws.rs.GET;
+import jakarta.ws.rs.POST;
 import jakarta.ws.rs.PUT;
 import jakarta.ws.rs.Path;
 import jakarta.ws.rs.PathParam;
 import jakarta.ws.rs.Produces;
 import jakarta.ws.rs.core.MediaType;
+import jakarta.ws.rs.core.Response;
+import java.util.List;
 import org.eclipse.microprofile.openapi.annotations.security.SecurityRequirement;
 import org.eclipse.microprofile.openapi.annotations.tags.Tag;
 
@@ -58,5 +62,27 @@ public class UserResource {
         Long requesterId = currentUserService.requireCurrentUserId();
         LensType lensType = LensType.fromString(rawLens);
         return profileService.getPublicProfile(requesterId, targetUserId, lensType);
+    }
+
+    @GET
+    @Path("/me/blocks")
+    public List<BlockedUserDto> listBlockedUsers() {
+        return profileService.listBlockedUsers(currentUserService.requireCurrentUserId());
+    }
+
+    @POST
+    @Path("/blocks/{userId}")
+    @Consumes(MediaType.WILDCARD)
+    public Response blockUser(@PathParam("userId") Long targetUserId) {
+        profileService.blockUser(currentUserService.requireCurrentUserId(), targetUserId);
+        return Response.noContent().build();
+    }
+
+    @DELETE
+    @Path("/blocks/{userId}")
+    @Consumes(MediaType.WILDCARD)
+    public Response unblockUser(@PathParam("userId") Long targetUserId) {
+        profileService.unblockUser(currentUserService.requireCurrentUserId(), targetUserId);
+        return Response.noContent().build();
     }
 }
