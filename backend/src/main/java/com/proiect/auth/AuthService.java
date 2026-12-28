@@ -1,5 +1,22 @@
 package com.proiect.auth;
 
+import com.proiect.common.LensType;
+import com.proiect.common.PresenceStatus;
+import com.proiect.dating.DatingPreference;
+import com.proiect.profile.Lens;
+import com.proiect.profile.Profile;
+import com.proiect.profile.User;
+import io.quarkus.elytron.security.common.BcryptUtil;
+import io.quarkus.mailer.Mail;
+import io.quarkus.mailer.Mailer;
+import io.quarkus.runtime.LaunchMode;
+import io.smallrye.jwt.build.Jwt;
+import jakarta.enterprise.context.ApplicationScoped;
+import jakarta.inject.Inject;
+import jakarta.transaction.Transactional;
+import jakarta.ws.rs.BadRequestException;
+import jakarta.ws.rs.WebApplicationException;
+import jakarta.ws.rs.core.Response;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -16,22 +33,6 @@ import java.util.regex.Pattern;
 
 import org.eclipse.microprofile.config.inject.ConfigProperty;
 import org.jboss.logging.Logger;
-
-import com.proiect.common.LensType;
-import com.proiect.common.PresenceStatus;
-import com.proiect.dating.DatingPreference;
-import com.proiect.profile.Lens;
-import com.proiect.profile.Profile;
-import com.proiect.profile.User;
-
-import io.quarkus.elytron.security.common.BcryptUtil;
-import io.quarkus.runtime.LaunchMode;
-import io.smallrye.jwt.build.Jwt;
-import jakarta.enterprise.context.ApplicationScoped;
-import jakarta.transaction.Transactional;
-import jakarta.ws.rs.BadRequestException;
-import jakarta.ws.rs.WebApplicationException;
-import jakarta.ws.rs.core.Response;
 
 @ApplicationScoped
 public class AuthService {
@@ -59,8 +60,12 @@ public class AuthService {
 
     @ConfigProperty(name = "mp.jwt.verify.issuer", defaultValue = "https://cliq.com/issuer")
     String jwtIssuer;
-    @ConfigProperty(name = "app.frontend.base-url", defaultValue = "http://127.0.0.1:5173")
-    String frontendBaseUrl;
+
+    @ConfigProperty(name = "app.frontend-url", defaultValue = "http://localhost:5173")
+    String frontendUrl;
+
+    @Inject
+    Mailer mailer;
 
     public boolean isAcademicDomain(String email) {
         if (email == null || email.isBlank()) {
@@ -283,9 +288,27 @@ public class AuthService {
         LOG.infof("Password reset requested for userId=%d (token valid until %s)", user.id, resetToken.expiresAt);
         if (LaunchMode.current() == LaunchMode.DEVELOPMENT) {
             LOG.infof("[DEV ONLY] Password reset link for %s: %s/reset-password?token=%s",
-            normalizedEmail, frontendBaseUrl, rawToken);
+                normalizedEmail, frontendUrl, rawToken);
         }
+        sendPasswordResetEmail(user, rawToken);
         return Optional.of(rawToken);
+    }
+
+    private void sendPasswordResetEmail(User user, String rawToken) {
+        String normalizedBase = frontendUrl != null ? frontendUrl.trim() : "http://localhost:5173";
+        while (normalizedBase.endsWith("/")) {
+            normalizedBase = normalizedBase.substring(0, normalizedBase.length() - 1);
+        }
+        String resetUrl = normalizedBase + "/reset-password?token=" + rawToken;
+        String greetingName = (user.firstName != null && !user.firstName.isBlank()) ? user.firstName : user.username;
+        String body = "Hi " + greetingName + ",\n\n"
+            + "We received a request to reset your Cliq password.\n"
+            + "Use the link below (valid for 30 minutes):\n"
+            + resetUrl + "\n\n"
+            + "Reset token: " + rawToken + "\n\n"
+            + "If you did not request a password reset, you can safely ignore this email.\n";
+
+        mailer.send(Mail.withText(user.email, "Cliq - Reset your password", body));
     }
 
     @Transactional
