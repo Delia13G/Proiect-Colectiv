@@ -116,6 +116,20 @@ public class ChatWebSocket {
                         chatService.handlePresenceChange(userId, status, false);
                     }
                 }
+                case "CALL_OFFER", "CALL_ANSWER", "ICE_CANDIDATE", "CALL_END" -> {
+                    Long chatId = readLongField(root, "chatId");
+                    if (chatId != null) {
+                        Long targetUserId = readLongField(root, "targetUserId");
+                        String mode = root.path("mode").asText(null);
+                        JsonNode signalNode = root.has("signal") && !root.get("signal").isNull()
+                            ? root.get("signal")
+                            : (root.has("payload") && !root.get("payload").isNull() ? root.get("payload") : null);
+                        Object signalObj = signalNode != null
+                            ? objectMapper.treeToValue(signalNode, Object.class)
+                            : null;
+                        chatService.relayCallSignal(userId, chatId, type, targetUserId, mode, signalObj);
+                    }
+                }
                 default -> LOG.debugf("Ignoring unknown WS message type '%s' from user %d", type, userId);
             }
         } catch (Exception ex) {
